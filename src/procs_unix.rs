@@ -269,20 +269,33 @@ impl Sampler {
             if stat.pid != pid {
                 continue;
             }
-            let (virt, rss, shared) = match std::fs::read_to_string(path.join("statm"))
-                .ok()
-                .and_then(|t| parse_statm(&t, self.page_size))
-            {
-                Some(m) => m,
-                None => (stat.vsize, stat.rss_pages.saturating_mul(self.page_size), 0),
+            let kthread = stat.vsize == 0 && stat.rss_pages == 0 && stat.state != Some('Z');
+            let uid = entry.metadata().ok().map(|m| m.uid());
+            let (virt, rss, shared) = if kthread {
+                (0, 0, 0)
+            } else {
+                match std::fs::read_to_string(path.join("statm"))
+                    .ok()
+                    .and_then(|t| parse_statm(&t, self.page_size))
+                {
+                    Some(m) => m,
+                    None => (stat.vsize, stat.rss_pages.saturating_mul(self.page_size), 0),
+                }
+            };
+            let io_bytes = if !kthread && (own_uid == 0 || uid == Some(own_uid)) {
+                read_io_bytes_in(&self.procfs, pid).unwrap_or(0)
+            } else {
+                0
             };
             parsed.push(RawProc {
                 pid,
                 stat,
+                uid,
+                kthread,
                 virt,
                 rss,
                 shared,
-                io_bytes: read_io_bytes_in(&self.procfs, pid).unwrap_or(0),
+                io_bytes,
             });
         }
 
@@ -320,17 +333,25 @@ impl Sampler {
             let key = (p.pid, p.stat.starttime);
             seen.insert(key, ());
             let st = self.statics.entry(key).or_insert_with(|| {
-                let uid = std::fs::metadata(self.procfs.proc_root.join(p.pid.to_string()))
-                    .ok()
-                    .map(|m| m.uid());
+                if p.kthread {
+                    return StaticInfo {
+                        exe_path: String::new(),
+                        cmdline: String::new(),
+                        uid: p.uid,
+                        cwd: None,
+                        launcher: super::Launcher::default(),
+                    };
+                }
+                let uid = p.uid;
                 let cmdline = read_cmdline_in(&self.procfs, p.pid);
                 let exe = read_exe_in(&self.procfs, p.pid);
-                let cwd = if !exe.is_empty() && uid == Some(own_uid) {
+                let can_read_private = own_uid == 0 || uid == Some(own_uid);
+                let cwd = if !exe.is_empty() && can_read_private {
                     read_cwd_in(&self.procfs, p.pid)
                 } else {
                     None
                 };
-                let lines = if uid == Some(own_uid) {
+                let lines = if can_read_private {
                     read_environ_in(&self.procfs, p.pid)
                 } else {
                     Vec::new()
@@ -778,6 +799,8 @@ fn _pid_ty(_: Pid) {}
 struct RawProc {
     pid: u32,
     stat: Stat,
+    uid: Option<u32>,
+    kthread: bool,
     virt: u64,
     rss: u64,
     shared: u64,
