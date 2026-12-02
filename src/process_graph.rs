@@ -313,10 +313,7 @@ impl<'a> ProcessGraph<'a> {
             it.members.push(i);
             it.protected |= locked(p);
             it.window |= p.has_window;
-            #[cfg(target_os = "linux")]
-            {
-                it.cpu_secs += p.cpu_secs;
-            }
+            it.cpu_secs += p.cpu_secs;
         }
         for n in 0..insts.len() {
             let rp = &procs[insts[n].root];

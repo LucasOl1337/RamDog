@@ -32,11 +32,6 @@ mod fans_linux;
 mod gerenciador;
 #[cfg(target_os = "linux")]
 mod gpu_linux;
-#[cfg(target_os = "linux")]
-#[path = "heat_linux.rs"]
-mod heat;
-#[cfg(not(target_os = "linux"))]
-#[path = "heat_stub.rs"]
 mod heat;
 mod hwtemp;
 mod icons;
@@ -66,6 +61,7 @@ mod startup_linux;
 mod sweep;
 #[cfg(windows)]
 mod sys;
+mod thermal;
 mod usage;
 
 fn main() -> eframe::Result<()> {

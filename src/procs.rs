@@ -221,7 +221,6 @@ pub struct ProcInfo {
     #[cfg(target_os = "linux")]
     pub swap: u64,
     /// CPU acumulada na vida inteira do processo (user + sys), em segundos.
-    #[cfg(target_os = "linux")]
     pub cpu_secs: f64,
     pub private_ws: u64,
     pub working_set: u64,
@@ -278,7 +277,6 @@ impl Default for ProcInfo {
             linux_memory: None,
             #[cfg(target_os = "linux")]
             swap: 0,
-            #[cfg(target_os = "linux")]
             cpu_secs: 0.0,
             private_ws: 0,
             working_set: 0,
@@ -607,6 +605,7 @@ impl Sampler {
                 name,
                 exe_path: st.exe_path,
                 cmdline: st.cmdline,
+                cpu_secs: (r.user_time.saturating_add(r.kernel_time)).max(0) as f64 / 1e7,
                 private_ws: r.private_ws,
                 working_set: r.working_set,
                 commit: r.commit,

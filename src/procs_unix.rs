@@ -529,6 +529,7 @@ impl Sampler {
                 name_lower,
                 exe_path: exe,
                 cmdline,
+                cpu_secs: 0.0,
                 private_ws: rss,
                 working_set: rss,
                 commit: virt,

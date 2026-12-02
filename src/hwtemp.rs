@@ -92,6 +92,23 @@ impl HwTemp {
             .cloned()
             .fold(None, |acc, v| Some(acc.map_or(v, |a: f32| a.max(v))))
     }
+
+    /// CPU fan speed in RPM from the already-sampled `fans` or `sensors` lists,
+    /// avoiding redundant `/sys/class/hwmon` directory scans in consumers like `heat`.
+    pub fn cpu_fan_rpm(&self) -> Option<u32> {
+        self.fans
+            .iter()
+            .find(|f| f.name.to_lowercase().contains("cpu"))
+            .and_then(|f| f.rpm)
+            .or_else(|| {
+                self.sensors
+                    .iter()
+                    .find(|s| s.kind == "rpm" && s.name.to_lowercase().contains("cpu"))
+                    .map(|s| s.value)
+            })
+            .filter(|v| *v >= 0.0)
+            .map(|v| v.round() as u32)
+    }
 }
 
 /// Canal de comando pro helper (linhas no stdin): `set <pct> <fan>`, `auto <fan>`,
