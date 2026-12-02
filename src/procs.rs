@@ -1,6 +1,7 @@
 //! Coleta de processos via NtQuerySystemInformation (mesma fonte do Task Manager),
 //! caminho/linha de comando via NtQueryInformationProcess, kill via TerminateProcess.
 
+#[cfg(windows)]
 use std::collections::HashMap;
 #[cfg(windows)]
 use std::time::Instant;
@@ -117,6 +118,8 @@ pub struct Launcher {
     /// `agent-bench@dailywork.service`, `app-org.chromium.Chromium-123.scope`. Sobrevive a
     /// `uwsm app`/`systemd-run`, que limpam o ambiente e reparentam para o systemd --user.
     pub unit: Option<String>,
+    /// True when the process's cgroup sits under `user@<uid>.service` (user systemd scope).
+    pub user_unit: bool,
 }
 
 impl Launcher {
@@ -254,6 +257,10 @@ pub struct ProcInfo {
     pub focused: bool,
     pub window_title: Option<String>,
     pub window_class: Option<String>,
+    /// Owner UID on Unix (captured during sampling so UI modules never stat `/proc`).
+    pub uid: Option<u32>,
+    /// Current working directory when captured by the sampler.
+    pub cwd: Option<String>,
     pub launcher: Launcher,
 }
 
@@ -292,6 +299,8 @@ impl Default for ProcInfo {
             focused: false,
             window_title: None,
             window_class: None,
+            uid: None,
+            cwd: None,
             launcher: Launcher::default(),
         }
     }
@@ -318,6 +327,16 @@ pub struct MemStatus {
     pub avail_phys: u64,
     #[cfg(target_os = "linux")]
     pub linux_commit: Option<(u64, u64)>, // Committed_AS, CommitLimit
+    #[cfg(target_os = "linux")]
+    pub free_phys: u64,
+    #[cfg(target_os = "linux")]
+    pub cached_phys: u64,
+    #[cfg(target_os = "linux")]
+    pub buffers_phys: u64,
+    #[cfg(target_os = "linux")]
+    pub reclaimable_phys: u64,
+    #[cfg(target_os = "linux")]
+    pub shmem_phys: u64,
     pub total_commit: u64,
     pub avail_commit: u64,
     pub swap_used: u64,
@@ -607,6 +626,8 @@ impl Sampler {
                 focused: false,
                 window_title: None,
                 window_class: None,
+                uid: None,
+                cwd: None,
                 launcher: st.launcher,
             });
         }

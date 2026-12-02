@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::time::Instant;
 
 use sysinfo::System;
@@ -74,8 +76,7 @@ impl Metrics {
 fn read_loadavg() -> Option<(f32, f32, f32)> {
     #[cfg(target_os = "linux")]
     {
-        let text = std::fs::read_to_string("/proc/loadavg").ok()?;
-        return crate::pressure::parse_loadavg(&text);
+        return read_loadavg_in(Path::new("/proc"));
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -87,10 +88,17 @@ fn read_loadavg() -> Option<(f32, f32, f32)> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn read_loadavg_in(proc_root: &Path) -> Option<(f32, f32, f32)> {
+    let text = std::fs::read_to_string(proc_root.join("loadavg")).ok()?;
+    crate::pressure::parse_loadavg(&text)
+}
+
 /// Throughput sums physical disks; utilization is the busiest individual disk.
 /// Keep counters per device so hotplug/reset cannot corrupt the aggregate delta.
 #[cfg(target_os = "linux")]
 struct DiskCounters {
+    proc_root: PathBuf,
     previous: Option<HashMap<String, [u64; 3]>>,
     prev_at: Instant,
 }
@@ -98,14 +106,19 @@ struct DiskCounters {
 #[cfg(target_os = "linux")]
 impl DiskCounters {
     fn new() -> Self {
+        Self::with_proc_root(PathBuf::from("/proc"))
+    }
+
+    fn with_proc_root(proc_root: PathBuf) -> Self {
         Self {
-            previous: read_diskstats(),
+            previous: read_diskstats_in(&proc_root),
             prev_at: Instant::now(),
+            proc_root,
         }
     }
 
     fn sample(&mut self) -> (Option<f32>, Option<f64>) {
-        let current = read_diskstats();
+        let current = read_diskstats_in(&self.proc_root);
         let now = Instant::now();
         let dt = now.duration_since(self.prev_at).as_secs_f64();
         let result = match (&self.previous, &current) {
@@ -176,8 +189,8 @@ fn is_whole_disk(name: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn read_diskstats() -> Option<HashMap<String, [u64; 3]>> {
-    let text = std::fs::read_to_string("/proc/diskstats").ok()?;
+fn read_diskstats_in(proc_root: &Path) -> Option<HashMap<String, [u64; 3]>> {
+    let text = std::fs::read_to_string(proc_root.join("diskstats")).ok()?;
     let mut disks = HashMap::new();
     for line in text.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
@@ -242,5 +255,35 @@ mod tests {
         for name in ["nvme0n1p1", "sda1", "dm-0", "zram0", "loop0", "mmcblk0p1"] {
             assert!(!is_whole_disk(name));
         }
+    }
+
+    #[test]
+    fn reads_diskstats_and_loadavg_from_substituted_proc_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "ramdog-metrics-procfs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("loadavg"), "1.50 0.75 0.25 2/400 999\n").unwrap();
+        std::fs::write(
+            dir.join("diskstats"),
+            concat!(
+                " 259 0 nvme0n1 10 0 200 5 20 0 400 8 0 120 13\n",
+                " 259 1 nvme0n1p1 10 0 200 5 20 0 400 8 0 120 13\n",
+                " 252 0 zram0 5 0 100 1 5 0 100 1 0 10 2\n"
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(read_loadavg_in(&dir), Some((1.5, 0.75, 0.25)));
+        let stats = read_diskstats_in(&dir).unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats.get("nvme0n1"), Some(&[200 * 512, 400 * 512, 120]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

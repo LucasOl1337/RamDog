@@ -16,7 +16,7 @@ use crate::config::Locale;
 use crate::identity;
 use crate::kit::{fmt_bytes, fmt_bytes_short, AddonAction, ACCENT, BG, LINE, MUTED, SURFACE};
 use crate::linux::{self, Job};
-use crate::procs::ProcInfo;
+use crate::procs::{MemStatus, ProcInfo};
 
 /// Leitura de `/proc/meminfo`, em bytes.
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -33,6 +33,19 @@ pub struct Mem {
 }
 
 impl Mem {
+    pub fn from_status(s: &MemStatus) -> Self {
+        Self {
+            total: s.total_phys,
+            available: s.avail_phys,
+            free: s.free_phys,
+            cached: s.cached_phys,
+            buffers: s.buffers_phys,
+            reclaimable: s.reclaimable_phys,
+            shmem: s.shmem_phys,
+            swap_total: s.swap_total,
+            swap_free: s.swap_total.saturating_sub(s.swap_used),
+        }
+    }
     pub fn used(&self) -> u64 {
         self.total.saturating_sub(self.available)
     }
@@ -676,6 +689,7 @@ impl Clean {
         &mut self,
         ui: &mut egui::Ui,
         procs: &[ProcInfo],
+        mem_status: &MemStatus,
         _mem: &dyn Fn(&ProcInfo) -> u64,
         locked: &dyn Fn(&ProcInfo) -> bool,
         locale: Locale,
@@ -712,7 +726,7 @@ impl Clean {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.ui_memory(ui, procs, locale);
+                self.ui_memory(ui, mem_status, locale);
                 ui.add_space(10.0);
                 self.ui_processes(ui, procs, locked, locale, &mut out);
                 ui.add_space(10.0);
@@ -723,9 +737,8 @@ impl Clean {
         out
     }
 
-    fn ui_memory(&mut self, ui: &mut egui::Ui, _procs: &[ProcInfo], locale: Locale) {
-        // A leitura de meminfo é barata; refaz a cada frame para a barra acompanhar o kill.
-        let m = meminfo();
+    fn ui_memory(&mut self, ui: &mut egui::Ui, mem_status: &MemStatus, locale: Locale) {
+        let m = Mem::from_status(mem_status);
         section(ui, "RAM", |ui| {
             let total = m.total.max(1);
             let used = m.used();

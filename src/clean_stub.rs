@@ -1,7 +1,7 @@
 //! Limpeza fora do Linux: a visão existe, mas explica que ainda não chegou.
 use crate::config::Locale;
 use crate::kit::AddonAction;
-use crate::procs::ProcInfo;
+use crate::procs::{MemStatus, ProcInfo};
 
 #[derive(Default)]
 pub struct Clean;
@@ -14,6 +14,7 @@ impl Clean {
         &mut self,
         ui: &mut egui::Ui,
         _procs: &[ProcInfo],
+        _mem_status: &MemStatus,
         _mem: &dyn Fn(&ProcInfo) -> u64,
         _locked: &dyn Fn(&ProcInfo) -> bool,
         locale: Locale,

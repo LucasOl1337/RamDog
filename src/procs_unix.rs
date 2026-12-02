@@ -6,12 +6,47 @@
 //! não muda (exe, cmdline, environ) é lido uma vez por (pid, starttime).
 
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::{launcher_from_env_lines, KillOutcome, MemStatus, ProcInfo};
 
 #[cfg(not(target_os = "linux"))]
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+/// Internal local-substitutable seam for `/proc` and `/sys` roots so `Sampler`,
+/// `mem_status`, and `linux_mem` can be tested end-to-end against temp directories.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+struct ProcFs {
+    proc_root: PathBuf,
+    sys_root: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcFs {
+    fn system() -> Self {
+        Self {
+            proc_root: PathBuf::from("/proc"),
+            sys_root: PathBuf::from("/sys"),
+        }
+    }
+
+    #[cfg(test)]
+    fn new(proc_root: PathBuf, sys_root: PathBuf) -> Self {
+        Self {
+            proc_root,
+            sys_root,
+        }
+    }
+
+    fn pid_path(&self, pid: u32, leaf: &str) -> PathBuf {
+        self.proc_root.join(pid.to_string()).join(leaf)
+    }
+}
 
 #[cfg(target_os = "linux")]
 const CPU_EMA_TAU: f64 = 1.0;
@@ -31,6 +66,7 @@ const FD_PER_SAMPLE: usize = 80;
 struct StaticInfo {
     exe_path: String,
     cmdline: String,
+    uid: Option<u32>,
     launcher: super::Launcher,
 }
 
@@ -115,6 +151,10 @@ pub struct Sampler {
     #[cfg(not(target_os = "linux"))]
     prev_io: HashMap<u32, (u64, Instant, u64)>,
     #[cfg(target_os = "linux")]
+    procfs: ProcFs,
+    #[cfg(target_os = "linux")]
+    fixed_ncpu: bool,
+    #[cfg(target_os = "linux")]
     clk_tck: u64,
     #[cfg(target_os = "linux")]
     page_size: u64,
@@ -137,12 +177,15 @@ impl Sampler {
     pub fn new() -> Self {
         #[cfg(target_os = "linux")]
         {
+            let procfs = ProcFs::system();
             let ncpu = sysconf_positive(libc::_SC_NPROCESSORS_ONLN) as f32;
             Self {
                 ncpu: ncpu.max(1.0),
+                fixed_ncpu: false,
                 clk_tck: sysconf_positive(libc::_SC_CLK_TCK),
                 page_size: sysconf_positive(libc::_SC_PAGESIZE),
-                boot_time: boot_time_secs(),
+                boot_time: boot_time_secs_in(&procfs),
+                procfs,
                 statics: HashMap::new(),
                 live: HashMap::new(),
                 smaps: HashMap::new(),
@@ -164,6 +207,24 @@ impl Sampler {
         }
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    fn with_procfs(procfs: ProcFs, ncpu: f32, clk_tck: u64, page_size: u64) -> Self {
+        let boot_time = boot_time_secs_in(&procfs);
+        Self {
+            ncpu: ncpu.max(1.0),
+            fixed_ncpu: true,
+            clk_tck: clk_tck.max(1),
+            page_size: page_size.max(1),
+            boot_time,
+            procfs,
+            statics: HashMap::new(),
+            live: HashMap::new(),
+            smaps: HashMap::new(),
+            fds: HashMap::new(),
+            last_at: None,
+        }
+    }
+
     pub fn sample(&mut self) -> Vec<ProcInfo> {
         #[cfg(target_os = "linux")]
         {
@@ -179,14 +240,16 @@ impl Sampler {
     fn sample_linux(&mut self) -> Vec<ProcInfo> {
         // /proc covers the machine, independent of this process's affinity/cgroup.
         // Refresh for CPU hotplug as well as the initial sample.
-        self.ncpu = sysconf_positive(libc::_SC_NPROCESSORS_ONLN) as f32;
+        if !self.fixed_ncpu {
+            self.ncpu = sysconf_positive(libc::_SC_NPROCESSORS_ONLN) as f32;
+        }
         let now = Instant::now();
         // Janela desta amostra, a mesma que o medidor do topo cobre. `None` só na primeira.
         let window = self.last_at.map(|t| now.duration_since(t).as_secs_f64());
         self.last_at = Some(now);
-        let uptime = read_uptime_secs();
+        let uptime = read_uptime_secs_in(&self.procfs);
         let own = std::process::id();
-        let Ok(dir) = std::fs::read_dir("/proc") else {
+        let Ok(dir) = std::fs::read_dir(&self.procfs.proc_root) else {
             return Vec::new();
         };
         let mut parsed = Vec::new();
@@ -195,6 +258,7 @@ impl Sampler {
                 continue;
             };
             let path = entry.path();
+            let uid = entry.metadata().ok().map(|m| m.uid());
             let Ok(stat_text) = std::fs::read_to_string(path.join("stat")) else {
                 continue;
             };
@@ -211,20 +275,24 @@ impl Sampler {
                 Some(m) => m,
                 None => (stat.vsize, stat.rss_pages.saturating_mul(self.page_size), 0),
             };
-            parsed.push(RawProc {
-                pid,
-                stat,
-                virt,
-                rss,
-                shared,
-                io_bytes: read_io_bytes(pid).unwrap_or(0),
-            });
+            parsed.push((
+                RawProc {
+                    pid,
+                    stat,
+                    virt,
+                    rss,
+                    shared,
+                    io_bytes: read_io_bytes_in(&self.procfs, pid).unwrap_or(0),
+                },
+                uid,
+            ));
         }
 
         let candidates: Vec<_> = parsed
             .iter()
-            .map(|p| ((p.pid, p.stat.starttime), p.rss))
+            .map(|(p, _)| ((p.pid, p.stat.starttime), p.rss))
             .collect();
+        let procfs = &self.procfs;
         refresh_cached_reads(
             &mut self.smaps,
             &candidates,
@@ -233,7 +301,7 @@ impl Sampler {
             SMAPS_PER_SAMPLE,
             own,
             |pid| {
-                std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+                std::fs::read_to_string(procfs.pid_path(pid, "smaps_rollup"))
                     .ok()
                     .and_then(|t| parse_smaps_rollup(&t))
             },
@@ -245,20 +313,22 @@ impl Sampler {
             FD_INTERVAL,
             FD_PER_SAMPLE,
             own,
-            count_fds,
+            |pid| count_fds_in(procfs, pid),
         );
 
         let mut seen = HashMap::new();
         let mut out = Vec::with_capacity(parsed.len());
-        for p in parsed {
+        for (p, uid) in parsed {
             let key = (p.pid, p.stat.starttime);
             seen.insert(key, ());
             let st = self.statics.entry(key).or_insert_with(|| {
-                let cmdline = read_cmdline(p.pid);
-                let exe = read_exe(p.pid);
-                let lines = read_environ(p.pid);
+                let cmdline = read_cmdline_in(&self.procfs, p.pid);
+                let exe = read_exe_in(&self.procfs, p.pid);
+                let lines = read_environ_in(&self.procfs, p.pid);
                 let mut launcher = launcher_from_env_lines(&lines);
-                launcher.unit = read_unit(p.pid);
+                let (unit, user_unit) = read_cgroup_unit_in(&self.procfs, p.pid);
+                launcher.unit = unit;
+                launcher.user_unit = user_unit;
                 if launcher.steam_app_id.is_none() {
                     for hay in [cmdline.as_str(), exe.as_str()] {
                         if let Some(id) = hay
@@ -282,9 +352,11 @@ impl Sampler {
                 StaticInfo {
                     exe_path: exe,
                     cmdline,
+                    uid,
                     launcher,
                 }
             });
+            let cwd = read_cwd_in(&self.procfs, p.pid);
             let ticks = p.stat.utime.saturating_add(p.stat.stime);
             let child_ticks = p.stat.cutime.saturating_add(p.stat.cstime);
             let (cpu_raw, cpu_pct, cpu_children, disk_bps) = match self.live.get(&key) {
@@ -382,6 +454,8 @@ impl Sampler {
                 focused: false,
                 window_title: None,
                 window_class: None,
+                uid: st.uid,
+                cwd,
                 launcher: st.launcher.clone(),
             });
         }
@@ -476,6 +550,8 @@ impl Sampler {
                 focused: false,
                 window_title: None,
                 window_class: None,
+                uid: None,
+                cwd: None,
                 launcher,
             });
         }
@@ -518,27 +594,7 @@ fn unix_to_filetime(unix_secs: u64) -> i64 {
 pub fn mem_status() -> MemStatus {
     #[cfg(target_os = "linux")]
     {
-        let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let total = kb_field(&text, "MemTotal:").unwrap_or(0);
-        let avail = kb_field(&text, "MemAvailable:").unwrap_or(0);
-        let swap_total = kb_field(&text, "SwapTotal:").unwrap_or(0);
-        let swap_free = kb_field(&text, "SwapFree:").unwrap_or(0);
-        let linux_commit = match (
-            kb_field(&text, "Committed_AS:"),
-            kb_field(&text, "CommitLimit:"),
-        ) {
-            (Some(a), Some(b)) => Some((a, b)),
-            _ => None,
-        };
-        return MemStatus {
-            linux_commit,
-            total_phys: total,
-            avail_phys: avail,
-            total_commit: linux_commit.map(|m| m.1).unwrap_or(0),
-            avail_commit: linux_commit.map(|m| m.1.saturating_sub(m.0)).unwrap_or(0),
-            swap_used: swap_total.saturating_sub(swap_free),
-            swap_total,
-        };
+        mem_status_in(&ProcFs::system())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -552,6 +608,41 @@ pub fn mem_status() -> MemStatus {
             swap_used: sys.total_swap().saturating_sub(sys.free_swap()),
             swap_total: sys.total_swap(),
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mem_status_in(procfs: &ProcFs) -> MemStatus {
+    let text = std::fs::read_to_string(procfs.proc_root.join("meminfo")).unwrap_or_default();
+    let total = kb_field(&text, "MemTotal:").unwrap_or(0);
+    let avail = kb_field(&text, "MemAvailable:").unwrap_or(0);
+    let free = kb_field(&text, "MemFree:").unwrap_or(0);
+    let cached = kb_field(&text, "Cached:").unwrap_or(0);
+    let buffers = kb_field(&text, "Buffers:").unwrap_or(0);
+    let reclaimable = kb_field(&text, "SReclaimable:").unwrap_or(0);
+    let shmem = kb_field(&text, "Shmem:").unwrap_or(0);
+    let swap_total = kb_field(&text, "SwapTotal:").unwrap_or(0);
+    let swap_free = kb_field(&text, "SwapFree:").unwrap_or(0);
+    let linux_commit = match (
+        kb_field(&text, "Committed_AS:"),
+        kb_field(&text, "CommitLimit:"),
+    ) {
+        (Some(a), Some(b)) => Some((a, b)),
+        _ => None,
+    };
+    MemStatus {
+        linux_commit,
+        free_phys: free,
+        cached_phys: cached,
+        buffers_phys: buffers,
+        reclaimable_phys: reclaimable,
+        shmem_phys: shmem,
+        total_phys: total,
+        avail_phys: avail,
+        total_commit: linux_commit.map(|m| m.1).unwrap_or(0),
+        avail_commit: linux_commit.map(|m| m.1.saturating_sub(m.0)).unwrap_or(0),
+        swap_used: swap_total.saturating_sub(swap_free),
+        swap_total,
     }
 }
 
@@ -722,8 +813,8 @@ fn sysconf_positive(name: libc::c_int) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn boot_time_secs() -> u64 {
-    let Ok(text) = std::fs::read_to_string("/proc/stat") else {
+fn boot_time_secs_in(procfs: &ProcFs) -> u64 {
+    let Ok(text) = std::fs::read_to_string(procfs.proc_root.join("stat")) else {
         return 0;
     };
     for line in text.lines() {
@@ -735,8 +826,8 @@ fn boot_time_secs() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn read_cmdline(pid: u32) -> String {
-    let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+fn read_cmdline_in(procfs: &ProcFs, pid: u32) -> String {
+    let Ok(bytes) = std::fs::read(procfs.pid_path(pid, "cmdline")) else {
         return String::new();
     };
     let parts: Vec<&str> = bytes
@@ -749,16 +840,23 @@ fn read_cmdline(pid: u32) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn read_exe(pid: u32) -> String {
-    std::fs::read_link(format!("/proc/{pid}/exe"))
+fn read_exe_in(procfs: &ProcFs, pid: u32) -> String {
+    std::fs::read_link(procfs.pid_path(pid, "exe"))
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
 
 #[cfg(target_os = "linux")]
-fn read_environ(pid: u32) -> Vec<String> {
-    let Ok(bytes) = std::fs::read(format!("/proc/{pid}/environ")) else {
+fn read_cwd_in(procfs: &ProcFs, pid: u32) -> Option<String> {
+    std::fs::read_link(procfs.pid_path(pid, "cwd"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn read_environ_in(procfs: &ProcFs, pid: u32) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(procfs.pid_path(pid, "environ")) else {
         return Vec::new();
     };
     bytes
@@ -768,12 +866,14 @@ fn read_environ(pid: u32) -> Vec<String> {
         .collect()
 }
 
-/// Folha do cgroup v2 (`0::/user.slice/.../hermes-gateway.service` → `hermes-gateway.service`).
-/// Lida uma vez por (pid, starttime), junto do environ: o processo não muda de unidade.
+/// Folha do cgroup v2 (`0::/user.slice/.../hermes-gateway.service` → `hermes-gateway.service`)
+/// e flag indicando se pertence a `user@<uid>.service`. Lida uma vez por (pid, starttime).
 #[cfg(target_os = "linux")]
-fn read_unit(pid: u32) -> Option<String> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-    parse_unit(&text)
+fn read_cgroup_unit_in(procfs: &ProcFs, pid: u32) -> (Option<String>, bool) {
+    let Ok(text) = std::fs::read_to_string(procfs.pid_path(pid, "cgroup")) else {
+        return (None, false);
+    };
+    (parse_unit(&text), text.contains("user@"))
 }
 
 #[cfg(target_os = "linux")]
@@ -787,8 +887,8 @@ pub(crate) fn parse_unit(cgroup: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_io_bytes(pid: u32) -> Option<u64> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
+fn read_io_bytes_in(procfs: &ProcFs, pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(procfs.pid_path(pid, "io")).ok()?;
     let mut read: Option<u64> = None;
     let mut write: Option<u64> = None;
     for line in text.lines() {
@@ -802,8 +902,8 @@ fn read_io_bytes(pid: u32) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn count_fds(pid: u32) -> Option<u32> {
-    let n = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.count();
+fn count_fds_in(procfs: &ProcFs, pid: u32) -> Option<u32> {
+    let n = std::fs::read_dir(procfs.pid_path(pid, "fd")).ok()?.count();
     Some(n as u32)
 }
 
@@ -830,8 +930,8 @@ fn first_sample_window(window: f64, age: f64) -> f64 {
 }
 
 #[cfg(target_os = "linux")]
-fn read_uptime_secs() -> f64 {
-    std::fs::read_to_string("/proc/uptime")
+fn read_uptime_secs_in(procfs: &ProcFs) -> f64 {
+    std::fs::read_to_string(procfs.proc_root.join("uptime"))
         .ok()
         .and_then(|t| t.split_whitespace().next()?.parse().ok())
         .unwrap_or(0.0)
@@ -864,10 +964,15 @@ fn kb_field(text: &str, key: &str) -> Option<u64> {
 /// `None` só quando o `/proc/meminfo` não abre.
 #[cfg(target_os = "linux")]
 pub fn linux_mem() -> Option<super::LinuxMem> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    linux_mem_in(&ProcFs::system())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mem_in(procfs: &ProcFs) -> Option<super::LinuxMem> {
+    let text = std::fs::read_to_string(procfs.proc_root.join("meminfo")).ok()?;
     let f = |k: &str| kb_field(&text, k).unwrap_or(0);
-    let (zram_orig, zram_used) = zram_totals();
-    let tmpfs = user_tmpfs();
+    let (zram_orig, zram_used) = zram_totals_in(procfs);
+    let tmpfs = user_tmpfs_in(procfs);
     Some(super::LinuxMem {
         shmem: f("Shmem:"),
         zram_used,
@@ -886,8 +991,8 @@ pub fn linux_mem() -> Option<super::LinuxMem> {
 
 /// (dados originais, RAM ocupada) somando todos os `/sys/block/zram*`.
 #[cfg(target_os = "linux")]
-fn zram_totals() -> (u64, u64) {
-    let Ok(rd) = std::fs::read_dir("/sys/block") else {
+fn zram_totals_in(procfs: &ProcFs) -> (u64, u64) {
+    let Ok(rd) = std::fs::read_dir(procfs.sys_root.join("block")) else {
         return (0, 0);
     };
     let mut total = (0, 0);
@@ -920,8 +1025,9 @@ fn parse_mm_stat(text: &str) -> (u64, u64) {
 /// tmpfs onde o usuário escreve arquivos (`/tmp`, `/dev/shm`, `/run/user/N`), com o usado.
 /// Ficam de fora os de sistema (`/run`, credenciais), que o usuário não tem como limpar.
 #[cfg(target_os = "linux")]
-fn user_tmpfs() -> Vec<(String, u64)> {
-    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+fn user_tmpfs_in(procfs: &ProcFs) -> Vec<(String, u64)> {
+    let mounts =
+        std::fs::read_to_string(procfs.proc_root.join("self/mounts")).unwrap_or_default();
     let mut out: Vec<(String, u64)> = Vec::new();
     for line in mounts.lines() {
         let mut it = line.split_whitespace();
@@ -1380,5 +1486,137 @@ mod tests {
             "sample took {elapsed:?} for {} processes",
             rows.len()
         );
+    }
+
+    #[test]
+    fn sample_linux_end_to_end_against_substituted_procfs() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "ramdog-procfs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proc_root = base.join("proc");
+        let sys_root = base.join("sys");
+        std::fs::create_dir_all(proc_root.join("100/fd")).unwrap();
+        std::fs::create_dir_all(proc_root.join("200/fd")).unwrap();
+        std::fs::create_dir_all(proc_root.join("300/fd")).unwrap();
+        std::fs::create_dir_all(sys_root.join("block/zram0")).unwrap();
+
+        std::fs::write(proc_root.join("stat"), "cpu 0 0 0 0\nbtime 1700000000\n").unwrap();
+        std::fs::write(proc_root.join("uptime"), "500.00 100.00\n").unwrap();
+        std::fs::write(
+            proc_root.join("meminfo"),
+            concat!(
+                "MemTotal:       16000000 kB\n",
+                "MemFree:         2000000 kB\n",
+                "MemAvailable:    8000000 kB\n",
+                "Buffers:          500000 kB\n",
+                "Cached:          3000000 kB\n",
+                "SReclaimable:     400000 kB\n",
+                "SUnreclaim:       300000 kB\n",
+                "Shmem:            200000 kB\n",
+                "SwapTotal:       4000000 kB\n",
+                "SwapFree:        3000000 kB\n",
+                "Committed_AS:    9000000 kB\n",
+                "CommitLimit:     8000000 kB\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            sys_root.join("block/zram0/mm_stat"),
+            "104857600 26214400 31457280 0 0 0 0 0\n",
+        )
+        .unwrap();
+
+        // Helper to write a valid /proc/<pid>/stat line.
+        // Fields after (comm): state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads itrealvalue starttime vsize rss
+        let write_stat = |pid: u32, comm: &str, state: char, ppid: u32, utime: u64, cutime: u64, starttime: u64| {
+            let line = format!(
+                "{pid} ({comm}) {state} {ppid} {pid} 1 0 -1 0 0 0 0 0 {utime} 0 {cutime} 0 20 0 4 0 {starttime} 4096000 1000\n"
+            );
+            std::fs::write(proc_root.join(format!("{pid}/stat")), line).unwrap();
+        };
+
+        // PID 100: parent started at t=100 ticks (1s after boot).
+        write_stat(100, "parent", 'S', 1, 50, 0, 100);
+        std::fs::write(proc_root.join("100/statm"), "1000 500 100 0 0 0 0\n").unwrap();
+        std::fs::write(
+            proc_root.join("100/smaps_rollup"),
+            "Rss: 2048 kB\nPss: 1536 kB\nPrivate_Clean: 512 kB\nPrivate_Dirty: 512 kB\nSwap: 256 kB\n",
+        )
+        .unwrap();
+        std::fs::write(proc_root.join("100/cmdline"), b"/usr/bin/node\0server.js\0").unwrap();
+        std::fs::write(
+            proc_root.join("100/cgroup"),
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/my-app.service\n",
+        )
+        .unwrap();
+        std::fs::write(proc_root.join("100/io"), "read_bytes: 1024\nwrite_bytes: 2048\n").unwrap();
+        std::fs::write(proc_root.join("100/fd/0"), "").unwrap();
+        std::fs::write(proc_root.join("100/fd/1"), "").unwrap();
+        let _ = symlink("/usr/bin/node", proc_root.join("100/exe"));
+        let _ = symlink("/tmp/project", proc_root.join("100/cwd"));
+
+        // PID 200: legitimate child of 100 (started later at t=200).
+        write_stat(200, "child", 'S', 100, 10, 0, 200);
+        std::fs::write(
+            proc_root.join("200/cgroup"),
+            "0::/system.slice/bg.service\n",
+        )
+        .unwrap();
+
+        // PID 300: claims raw_ppid=200, but started BEFORE 200 (t=50 < t=200) -> recycled PID!
+        write_stat(300, "recycled", 'S', 200, 5, 0, 50);
+
+        let procfs = ProcFs::new(proc_root.clone(), sys_root.clone());
+        let mut sampler = Sampler::with_procfs(procfs.clone(), 4.0, 100, 4096);
+
+        let first = sampler.sample();
+        assert_eq!(first.len(), 3);
+        let p100 = first.iter().find(|p| p.pid == 100).unwrap();
+        let p200 = first.iter().find(|p| p.pid == 200).unwrap();
+        let p300 = first.iter().find(|p| p.pid == 300).unwrap();
+
+        assert_eq!(p100.cmdline, "/usr/bin/node server.js");
+        assert_eq!(p100.exe_path, "/usr/bin/node");
+        assert_eq!(p100.cwd.as_deref(), Some("/tmp/project"));
+        assert_eq!(p100.launcher.unit.as_deref(), Some("my-app.service"));
+        assert!(p100.launcher.user_unit);
+        assert_eq!(p100.linux_memory, Some((1024 * 1024, 1536 * 1024)));
+        assert_eq!(p100.swap, 256 * 1024);
+        assert_eq!(p100.handles, Some(2));
+        assert!(p100.uid.is_some());
+
+        assert_eq!(p200.ppid, 100);
+        assert!(!p200.launcher.user_unit);
+        assert_eq!(p200.launcher.unit.as_deref(), Some("bg.service"));
+
+        // Recycled parent PID rejected because parent created after child.
+        assert_eq!(p300.raw_ppid, 200);
+        assert_eq!(p300.ppid, 0);
+
+        // Verify mem_status_in and linux_mem_in against the same fake ProcFs.
+        let ms = mem_status_in(&procfs);
+        assert_eq!(ms.total_phys, 16_000_000 * 1024);
+        assert_eq!(ms.avail_phys, 8_000_000 * 1024);
+        assert_eq!(ms.free_phys, 2_000_000 * 1024);
+        assert_eq!(ms.cached_phys, 3_000_000 * 1024);
+        assert_eq!(ms.buffers_phys, 500_000 * 1024);
+        assert_eq!(ms.reclaimable_phys, 400_000 * 1024);
+        assert_eq!(ms.shmem_phys, 200_000 * 1024);
+        assert_eq!(ms.swap_used, 1_000_000 * 1024);
+        assert_eq!(ms.linux_commit, Some((9_000_000 * 1024, 8_000_000 * 1024)));
+
+        let lm = linux_mem_in(&procfs).unwrap();
+        assert_eq!(lm.zram_orig, 104_857_600);
+        assert_eq!(lm.zram_used, 31_457_280);
+        assert_eq!(lm.kernel, 300_000 * 1024);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

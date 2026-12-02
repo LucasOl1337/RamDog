@@ -10,15 +10,8 @@ use crate::categories::Category;
 use crate::identity;
 use crate::procs::ProcInfo;
 
-/// Uma janela do compositor, só com o que o modelo usa.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Win {
-    pub address: String,
-    pub pid: u32,
-    pub title: String,
-    pub class: String,
-    pub focused: bool,
-}
+/// Uma janela do compositor, reutilizada direto do `Snapshot`.
+pub use crate::sampler::DesktopWindow as Win;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Section {

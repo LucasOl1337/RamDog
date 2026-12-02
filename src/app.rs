@@ -548,34 +548,16 @@ impl App {
     // ---------- dados ----------
 
     fn ingest(&mut self, ctx: &egui::Context) {
-        let mut got = None;
-        while let Ok(s) = self.sampler.rx.try_recv() {
-            got = Some(s);
-        }
-        let Some(snap) = got else { return };
-        for (key, icon) in snap.new_icons {
-            let tex = icon.map(|ic| {
-                let img = egui::ColorImage::from_rgba_unmultiplied([ic.width, ic.height], &ic.rgba);
-                ctx.load_texture(format!("icon:{key}"), img, egui::TextureOptions::LINEAR)
-            });
-            self.icons.insert(key, tex);
-        }
+        let Some(snap) = self.sampler.drain_latest() else {
+            return;
+        };
+        sampler::upload_icons(ctx, &mut self.icons, snap.new_icons);
         self.procs = snap.procs;
         self.mem = snap.mem;
         self.kernel = snap.kernel;
         self.last_sample = Some(snap.taken);
         self.sample_ms = snap.sample_ms;
-        // Primeira amostra de GetSystemTimes não tem delta — guarda o % anterior
-        // pra o medidor não piscar "–" no primeiro tick.
-        let cpu_keep = if snap.sys.cpu_pct.is_none() {
-            self.sys.cpu_pct
-        } else {
-            None
-        };
         self.sys = snap.sys;
-        if let Some(p) = cpu_keep {
-            self.sys.cpu_pct = Some(p);
-        }
         #[cfg(target_os = "linux")]
         {
             self.sys.gpu = self
@@ -589,7 +571,6 @@ impl App {
         self.gpu_per_proc = snap.gpu_per_proc;
         self.hwtemp = snap.hwtemp;
         self.push_hist();
-        self.attach_windows();
         self.usage.tick(&self.procs);
         self.usage.save_if_due();
         // Nome de cada PID guardado enquanto ele existe: é o que permite dizer
@@ -886,30 +867,6 @@ impl App {
         }
         b.shared_and_cache = used.saturating_sub(b.measured());
         b
-    }
-
-    fn attach_windows(&mut self) {
-        #[cfg(target_os = "linux")]
-        {
-            let focused = crate::desktop_linux::focused_pid();
-            let by_pid = crate::desktop_linux::windows_by_pid();
-            for p in self.procs.iter_mut() {
-                if let Some(w) = by_pid.get(&p.pid) {
-                    p.has_window = w.mapped;
-                    p.window_title = if w.title.is_empty() {
-                        None
-                    } else {
-                        Some(w.title.clone())
-                    };
-                    p.window_class = if w.class.is_empty() {
-                        None
-                    } else {
-                        Some(w.class.clone())
-                    };
-                }
-                p.focused = focused == Some(p.pid);
-            }
-        }
     }
 
     fn cat(&self, pid: u32) -> Category {
@@ -3428,8 +3385,11 @@ impl App {
                         || locked.contains(&p.name_lower)
                         || p.pid == me
                 };
+                let mem_status = self.mem;
                 let procs = std::mem::take(&mut self.procs);
-                let evs = self.clean.ui(ui, &procs, &mem, &is_locked, self.cfg.locale);
+                let evs = self
+                    .clean
+                    .ui(ui, &procs, &mem_status, &mem, &is_locked, self.cfg.locale);
                 self.procs = procs;
                 evs
             }

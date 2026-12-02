@@ -114,13 +114,11 @@ impl Tracker {
             }
             e.open_secs += add;
             #[cfg(target_os = "linux")]
-            if let Some(pid) = crate::desktop_linux::focused_pid() {
-                if procs
-                    .iter()
-                    .any(|p| p.pid == pid && p.exe_path.to_lowercase() == *path)
-                {
-                    e.linux_focus_secs += add;
-                }
+            if procs
+                .iter()
+                .any(|p| p.focused && p.exe_path.to_lowercase() == *path)
+            {
+                e.linux_focus_secs += add;
             }
             e.last_seen = stamp;
             if fresh {
@@ -173,15 +171,25 @@ impl Tracker {
 /// programas que o usuário abre e usa. Nada de dentro do Windows entra: componente do
 /// sistema não é "app que eu uso".
 fn live_paths(procs: &[ProcInfo]) -> HashMap<String, String> {
+    #[cfg(target_os = "linux")]
+    let any_window = procs.iter().any(|p| p.has_window);
+    #[cfg(not(target_os = "linux"))]
     let windowed = windowed_pids();
     procs
         .iter()
         .filter(|p| !p.exe_path.is_empty())
         .filter(|p| {
-            windowed
-                .as_ref()
-                .map(|w| w.contains(&p.pid))
-                .unwrap_or(true)
+            #[cfg(target_os = "linux")]
+            {
+                !any_window || p.has_window
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                windowed
+                    .as_ref()
+                    .map(|w| w.contains(&p.pid))
+                    .unwrap_or(true)
+            }
         })
         .map(|p| (p.exe_path.to_lowercase(), p.name.clone()))
         .filter(|(p, _)| !in_windows_dir(p))
@@ -190,11 +198,6 @@ fn live_paths(procs: &[ProcInfo]) -> HashMap<String, String> {
 
 /// PIDs donos de alguma janela de topo visível e com título. `None` fora do Windows —
 /// aí a contagem volta a valer para todo processo.
-#[cfg(target_os = "linux")]
-fn windowed_pids() -> Option<HashSet<u32>> {
-    crate::desktop_linux::windowed_pids()
-}
-
 #[cfg(not(any(windows, target_os = "linux")))]
 fn windowed_pids() -> Option<HashSet<u32>> {
     None

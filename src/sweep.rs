@@ -304,24 +304,16 @@ fn is_service(p: &ProcInfo) -> Option<String> {
     }
 }
 
-/// Pasta de trabalho, pra dizer qual sessão de agente é qual.
-fn cwd_of(pid: u32) -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let shown = match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
-            Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
-            Some(rest) => format!("~/{}", rest.display()),
-            None => path.display().to_string(),
-        };
-        Some(shown)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        None
-    }
+/// Pasta de trabalho formatada com `~`, vinda do `ProcInfo` amostrado.
+fn format_cwd(cwd: Option<&str>) -> Option<String> {
+    let path = std::path::Path::new(cwd?);
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let shown = match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    };
+    Some(shown)
 }
 
 /// Nome do programa: o script quando o binário é um runtime (`node …/chrome-devtools-axi/…`).
@@ -865,7 +857,7 @@ pub fn classify(
         if let Some(t) = title {
             detail.push_str(&format!(" · {t}"));
         } else if tier != Tier::Keep && it.kind == Kind::Agent {
-            if let Some(dir) = cwd_of(rp.pid) {
+            if let Some(dir) = format_cwd(rp.cwd.as_deref()) {
                 detail.push_str(&format!(" · {dir}"));
             }
         }

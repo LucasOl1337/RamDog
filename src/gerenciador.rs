@@ -235,6 +235,7 @@ struct Gerenciador {
     pal: Palette,
     sampler: SamplerHandle,
     procs: Vec<ProcInfo>,
+    windows: Vec<Win>,
     idx: HashMap<u32, usize>,
     mem: MemStatus,
     sys: SysSample,
@@ -284,6 +285,7 @@ impl Gerenciador {
             cfg,
             pal,
             procs: Vec::new(),
+            windows: Vec::new(),
             idx: HashMap::new(),
             mem: MemStatus::default(),
             sys: SysSample::default(),
@@ -320,30 +322,14 @@ impl Gerenciador {
     }
 
     fn ingest(&mut self, ctx: &egui::Context) {
-        let mut got = None;
-        while let Ok(s) = self.sampler.rx.try_recv() {
-            got = Some(s);
-        }
-        let Some(snap) = got else { return };
-        for (key, icon) in snap.new_icons {
-            let tex = icon.map(|ic| {
-                let img = egui::ColorImage::from_rgba_unmultiplied([ic.width, ic.height], &ic.rgba);
-                ctx.load_texture(format!("icon:{key}"), img, egui::TextureOptions::LINEAR)
-            });
-            self.icons.insert(key, tex);
-        }
+        let Some(snap) = self.sampler.drain_latest() else {
+            return;
+        };
+        sampler::upload_icons(ctx, &mut self.icons, snap.new_icons);
         self.procs = snap.procs;
+        self.windows = snap.windows;
         self.mem = snap.mem;
-        let keep_cpu = snap
-            .sys
-            .cpu_pct
-            .is_none()
-            .then_some(self.sys.cpu_pct)
-            .flatten();
         self.sys = snap.sys;
-        if keep_cpu.is_some() {
-            self.sys.cpu_pct = keep_cpu;
-        }
         #[cfg(target_os = "linux")]
         {
             self.sys.gpu = self.sys.gpu_linux.cards.first().cloned();
@@ -366,7 +352,6 @@ impl Gerenciador {
             .map(|(k, v)| (k.clone(), *v))
             .collect();
         let cats = categories::classify(&self.procs, &overrides);
-        let windows = windows();
         let me = std::process::id();
         let locked = &self.cfg.locked;
         let home = std::env::var("HOME").ok();
@@ -374,11 +359,15 @@ impl Gerenciador {
         let protected = |p: &ProcInfo| {
             is_critical(&p.name_lower, p.pid) || locked.contains(&p.name_lower) || p.pid == me
         };
-        let cwd = |pid: u32| cwd_of(pid);
+        let cwd = |pid: u32| {
+            self.idx
+                .get(&pid)
+                .and_then(|&i| self.procs[i].cwd.clone())
+        };
         let app_name = |exe: &str, class: &str| app_name(exe, class);
         let mut entries = model::build(&model::Inputs {
             procs: &self.procs,
-            windows: &windows,
+            windows: &self.windows,
             cats: &cats,
             mem: &mem,
             protected: &protected,
@@ -1517,51 +1506,17 @@ fn mem_of(p: &ProcInfo) -> u64 {
     p.private_ws
 }
 
-#[cfg(target_os = "linux")]
-fn windows() -> Vec<Win> {
-    crate::desktop_linux::clients()
-        .into_iter()
-        .map(|w| Win {
-            address: w.address,
-            pid: w.pid,
-            title: w.title,
-            class: w.class,
-            focused: w.focused,
-        })
-        .collect()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn windows() -> Vec<Win> {
-    Vec::new()
-}
-
 /// Processo de outro usuário (root, serviços do sistema): pertence à seção Sistema.
 #[cfg(unix)]
 fn other_user(p: &ProcInfo) -> bool {
-    use std::os::unix::fs::MetadataExt;
     static ME: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let me = *ME.get_or_init(|| unsafe { libc::getuid() });
-    std::fs::metadata(format!("/proc/{}", p.pid))
-        .map(|m| m.uid() != me)
-        .unwrap_or(false)
+    p.uid.is_some_and(|u| u != me)
 }
 
 #[cfg(not(unix))]
 fn other_user(p: &ProcInfo) -> bool {
     p.session == 0
-}
-
-#[cfg(target_os = "linux")]
-fn cwd_of(pid: u32) -> Option<String> {
-    std::fs::read_link(format!("/proc/{pid}/cwd"))
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn cwd_of(_pid: u32) -> Option<String> {
-    None
 }
 
 #[cfg(target_os = "linux")]
@@ -1663,23 +1618,24 @@ fn open_full(pid: Option<u32>) -> Result<(), String> {
 /// `ramdog --gerenciador --dump`: as linhas do Gerenciador em texto, sem abrir janela.
 #[cfg(target_os = "linux")]
 fn dump() {
-    let _ = crate::desktop_linux::clients();
+    let _ = crate::desktop_linux::snapshot();
     let mut sampler = procs::Sampler::new();
     let _ = sampler.sample();
     std::thread::sleep(Duration::from_millis(1200));
-    let procs = sampler.sample();
+    let mut procs = sampler.sample();
+    let windows = sampler::attach_desktop(&mut procs);
     let cfg = Config::load();
     let overrides: HashMap<String, Category> =
         cfg.overrides.iter().map(|(k, v)| (k.clone(), *v)).collect();
     let cats = categories::classify(&procs, &overrides);
-    let windows = windows();
+    let idx: HashMap<u32, usize> = procs.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
     let me = std::process::id();
     let home = std::env::var("HOME").ok();
     let mem = |p: &ProcInfo| Some(mem_of(p));
     let protected = |p: &ProcInfo| {
         is_critical(&p.name_lower, p.pid) || cfg.locked.contains(&p.name_lower) || p.pid == me
     };
-    let cwd = |pid: u32| cwd_of(pid);
+    let cwd = |pid: u32| idx.get(&pid).and_then(|&i| procs[i].cwd.clone());
     let app_name = |exe: &str, class: &str| app_name(exe, class);
     let mut entries = model::build(&model::Inputs {
         procs: &procs,

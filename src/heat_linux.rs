@@ -77,6 +77,8 @@ pub struct Row {
     pub cmdline: String,
     pub class: Class,
     pub unit: Option<String>,
+    /// True when the process's systemd unit runs under `user@<uid>.service`.
+    pub user_unit: bool,
     pub opener: Option<String>,
     /// App aberto pela sessão (Hyprland, autostart): pendurado no systemd por natureza.
     pub session: bool,
@@ -152,6 +154,7 @@ pub fn build_rows(
                     Owner::Service { unit, .. } => Some(unit.clone()),
                     _ => None,
                 },
+                user_unit: rp.launcher.user_unit,
                 opener: match &l.owner {
                     Owner::Owned(o) => o.clone(),
                     _ => None,
@@ -286,11 +289,6 @@ fn cpu_fan_rpm() -> Option<u32> {
         }
     }
     None
-}
-
-/// Unit de usuário (`user@1000.service/...`) ou de sistema, pelo cgroup do PID.
-fn user_unit(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|c| c.contains("user@"))
 }
 
 /// Para e mascara a unit; se o arquivo da unit mora onde a máscara iria, desabilita.
@@ -527,10 +525,9 @@ impl Heat {
         }));
     }
 
-    fn stop_service(&mut self, pid: u32, unit: String, locale: Locale) {
+    fn stop_service(&mut self, unit: String, user: bool, locale: Locale) {
         let en = locale == Locale::English;
         self.jobs.push(crate::linux::spawn(move || {
-            let user = user_unit(pid);
             let how = stop_unit(&unit, user).map_err(|e| {
                 if en {
                     format!("Could not stop {unit}: {e}")
@@ -747,7 +744,7 @@ impl Heat {
                                 self.confirm = None;
                                 match &r.unit {
                                     Some(u) if r.class == Class::Service => {
-                                        self.stop_service(r.pid, u.clone(), locale)
+                                        self.stop_service(u.clone(), r.user_unit, locale)
                                     }
                                     _ => out.push(AddonAction::Kill(r.kill.clone())),
                                 }

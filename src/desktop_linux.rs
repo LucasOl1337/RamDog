@@ -1,5 +1,5 @@
 //! Desktop integration: application icons and window/focus usage history.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -11,7 +11,7 @@ pub struct WindowInfo {
 }
 
 /// Uma janela com o endereço do compositor, para o Gerenciador focar e fechar.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClientWindow {
     pub address: String,
     pub pid: u32,
@@ -21,11 +21,10 @@ pub struct ClientWindow {
 }
 
 #[derive(Clone, Default)]
-struct Desktop {
-    windows: Option<HashSet<u32>>,
-    focused: Option<u32>,
-    by_pid: HashMap<u32, WindowInfo>,
-    clients: Vec<ClientWindow>,
+pub struct DesktopSnapshot {
+    pub focused: Option<u32>,
+    pub by_pid: HashMap<u32, WindowInfo>,
+    pub clients: Vec<ClientWindow>,
 }
 
 /// Intervalo da leitura do `hyprctl`. A lista completa vive bem com 2 s; o Gerenciador
@@ -35,10 +34,10 @@ static POLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 pub fn set_poll_ms(ms: u64) {
     POLL_MS.store(ms.max(250), std::sync::atomic::Ordering::Relaxed);
 }
-fn desktop() -> Desktop {
-    static CACHE: OnceLock<Arc<Mutex<Desktop>>> = OnceLock::new();
+pub fn snapshot() -> DesktopSnapshot {
+    static CACHE: OnceLock<Arc<Mutex<DesktopSnapshot>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| {
-        let cache = Arc::new(Mutex::new(Desktop::default()));
+        let cache = Arc::new(Mutex::new(DesktopSnapshot::default()));
         let target = cache.clone();
         std::thread::spawn(move || loop {
             let parsed = crate::linux::command("hyprctl", &["-j", "clients"])
@@ -52,8 +51,7 @@ fn desktop() -> Desktop {
                 .and_then(|w| w["address"].as_str().map(str::to_owned));
             let mut by_pid = HashMap::new();
             let mut clients = Vec::new();
-            let windows = parsed.as_ref().map(|v| {
-                let mut set = HashSet::new();
+            if let Some(v) = parsed.as_ref() {
                 for w in v {
                     let Some(pid) = w["pid"].as_u64().map(|n| n as u32) else {
                         continue;
@@ -65,7 +63,6 @@ fn desktop() -> Desktop {
                         mapped,
                     };
                     if mapped {
-                        set.insert(pid);
                         let address = w["address"].as_str().unwrap_or("").to_string();
                         clients.push(ClientWindow {
                             focused: focused_address.as_deref() == Some(address.as_str()),
@@ -85,14 +82,12 @@ fn desktop() -> Desktop {
                         })
                         .or_insert(info);
                 }
-                set
-            });
+            }
             let focused = focused_window
                 .as_ref()
                 .and_then(|w| w["pid"].as_u64().map(|n| n as u32));
             if let Ok(mut d) = target.lock() {
-                *d = Desktop {
-                    windows,
+                *d = DesktopSnapshot {
                     focused,
                     by_pid,
                     clients,
@@ -105,19 +100,6 @@ fn desktop() -> Desktop {
         cache
     });
     cache.lock().map(|d| d.clone()).unwrap_or_default()
-}
-pub fn windowed_pids() -> Option<HashSet<u32>> {
-    desktop().windows
-}
-pub fn focused_pid() -> Option<u32> {
-    desktop().focused
-}
-pub fn windows_by_pid() -> HashMap<u32, WindowInfo> {
-    desktop().by_pid
-}
-/// Janelas mapeadas, na ordem do compositor, com endereço.
-pub fn clients() -> Vec<ClientWindow> {
-    desktop().clients
 }
 fn name_index() -> &'static (HashMap<String, (u8, String)>, HashMap<String, String>) {
     static INDEX: OnceLock<(HashMap<String, (u8, String)>, HashMap<String, String>)> =
