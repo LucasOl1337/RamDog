@@ -727,10 +727,7 @@ fn thermal_card(ui: &mut egui::Ui, hw_name: &str, rows: &[&SensorRow], locale: L
                         temp_color(s.value.round() as u32),
                     ),
                     "rpm" => (format!("{:>5.0} RPM", s.value), MUTED),
-                    _ => (
-                        format!("{:>5.1} %", s.value),
-                        load_color(s.value / 100.0),
-                    ),
+                    _ => (format!("{:>5.1} %", s.value), load_color(s.value / 100.0)),
                 };
                 let is_load = !matches!(s.kind.as_str(), "temp" | "rpm");
                 ui.horizontal(|ui| {

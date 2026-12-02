@@ -1053,10 +1053,8 @@ mod tests {
     fn observe_at_tracks_sliding_window_rapl_watts_pid_reuse_and_auto_kill_dedup() {
         let mut plat = FakePlatform::default();
         // 100 J over 10 s -> 10 W
-        plat.rapl
-            .push_back(RaplReading::EnergyUj(1_000_000_000));
-        plat.rapl
-            .push_back(RaplReading::EnergyUj(1_100_000_000));
+        plat.rapl.push_back(RaplReading::EnergyUj(1_000_000_000));
+        plat.rapl.push_back(RaplReading::EnergyUj(1_100_000_000));
         plat.rapl.push_back(RaplReading::Denied);
 
         let t0 = Instant::now();

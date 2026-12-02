@@ -318,7 +318,12 @@ pub(in crate::app) struct NameShare {
 impl NameShare {
     pub(in crate::app) fn label(&self, locale: Locale) -> String {
         if self.count > 1 {
-            format!("{} ×{} {}", self.name, self.count, fmt_pct(self.pct, locale))
+            format!(
+                "{} ×{} {}",
+                self.name,
+                self.count,
+                fmt_pct(self.pct, locale)
+            )
         } else {
             format!("{} {}", self.name, fmt_pct(self.pct, locale))
         }
@@ -466,8 +471,7 @@ pub(super) fn calculate_breakdown(
         let l = &kernel.linux;
         let proc_swap: u64 = procs.iter().map(|p| p.swap).sum();
         let swap = l.swap_used.max(l.zram_orig).max(1);
-        let zram_procs =
-            (l.zram_used as u128 * proc_swap.min(swap) as u128 / swap as u128) as u64;
+        let zram_procs = (l.zram_used as u128 * proc_swap.min(swap) as u128 / swap as u128) as u64;
         b.zram_swap = zram_procs;
         b.ram_files = l
             .shmem

@@ -255,7 +255,9 @@ fn search_matches_all_sources_and_exact_pid_only() {
     }
     for miss in ["123", "absent"] {
         vs.search = miss.into();
-        assert!(table.rows_for_frame(false, &vs.as_view(), NOW_FT).is_empty());
+        assert!(table
+            .rows_for_frame(false, &vs.as_view(), NOW_FT)
+            .is_empty());
     }
 }
 

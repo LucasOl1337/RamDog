@@ -462,10 +462,8 @@ impl ProcessTable {
             RowCacheAction::Reuse => self.row_cache.rows(),
             RowCacheAction::ReconcileSnapshot => {
                 let search = view.search.trim().to_lowercase();
-                let mut keep: HashSet<u32> = self
-                    .matching_pids(view, &search)
-                    .into_iter()
-                    .collect();
+                let mut keep: HashSet<u32> =
+                    self.matching_pids(view, &search).into_iter().collect();
                 let shown_count = keep.len();
                 if view.view == ViewMode::Tree {
                     let hits: Vec<u32> = keep.iter().copied().collect();
@@ -535,7 +533,12 @@ impl ProcessTable {
         let (own, own_cpu) = self
             .by_pid
             .get(&pid)
-            .map(|&i| (metric_of(self.metric, &self.procs[i]), self.procs[i].cpu_pct))
+            .map(|&i| {
+                (
+                    metric_of(self.metric, &self.procs[i]),
+                    self.procs[i].cpu_pct,
+                )
+            })
             .unwrap_or((0, 0.0));
         let mut total = own;
         let mut count = 1usize;
@@ -925,19 +928,18 @@ impl ProcessTable {
             groups.push(g);
         }
 
-        let mut order: Vec<usize> = (0..groups.len()).collect();
-        order.sort_by(|&a, &b| {
-            let (ga, gb) = (&groups[a], &groups[b]);
+        groups.sort_by(|ga, gb| {
             let fa = self.group_sort_fields(ga);
             let fb = self.group_sort_fields(gb);
             cmp_sort_fields(view.sort, view.sort_desc, &fa, &fb).then(ga.key.cmp(&gb.key))
         });
 
         let base = self.groups.len();
+        let added = groups.len();
         self.groups.extend(groups);
         let searching = !search_lower.is_empty();
-        let mut rows: Vec<Row> = Vec::with_capacity(order.len() + 8);
-        for gi in order.into_iter().map(|i| base + i) {
+        let mut rows: Vec<Row> = Vec::with_capacity(added + 8);
+        for gi in base..(base + added) {
             let g = &self.groups[gi];
             if g.pids.len() < 2 {
                 rows.push(Row::Proc {
@@ -1000,12 +1002,7 @@ impl ProcessTable {
                 oldest = p.create_time;
             }
             let id = identity::of(p);
-            if best
-                .as_ref()
-                .map(|b| identity::richness(b))
-                .unwrap_or(0)
-                < identity::richness(&id)
-            {
+            if best.as_ref().map(|b| identity::richness(b)).unwrap_or(0) < identity::richness(&id) {
                 if let Some(o) = &id.origin {
                     origin = o.clone();
                 }

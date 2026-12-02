@@ -763,7 +763,11 @@ pub fn format_kill_report<'a>(
         });
     }
     if parts.is_empty() && report.errors.is_empty() && report.held_zombies.is_empty() {
-        parts.push(locale.text("nada a encerrar", "nothing to terminate").into());
+        parts.push(
+            locale
+                .text("nada a encerrar", "nothing to terminate")
+                .into(),
+        );
     }
     let mut msg = parts.join(", ");
     let mut warn = false;
@@ -864,9 +868,9 @@ impl CloseTracker {
     }
 
     pub fn has_active_grace(&self, now: Instant) -> bool {
-        self.closing.values().any(|c| {
-            now.saturating_duration_since(c.at) < CLOSE_GRACE + Duration::from_millis(200)
-        })
+        self.closing
+            .values()
+            .any(|c| now.saturating_duration_since(c.at) < CLOSE_GRACE + Duration::from_millis(200))
     }
 
     /// Remove and return entries whose processes have all exited the current snapshot.
@@ -1068,7 +1072,6 @@ mod tests {
     enum KillBehavior {
         Exit,
         BecomeZombie,
-        Outcome(KillOutcome),
     }
 
     #[derive(Default)]
@@ -1147,7 +1150,6 @@ mod tests {
                     p.state = 'Z';
                     KillOutcome::Signaled
                 }
-                KillBehavior::Outcome(o) => o,
             }
         }
 
@@ -1276,7 +1278,8 @@ mod tests {
         assert_eq!(*os.kills.borrow(), vec![10]);
         assert_eq!(*os.sleeps.borrow(), vec![TERM_GRACE]);
 
-        let (msg, warn) = format_kill_report(&os, &report, &|_| None, &HashMap::new(), Locale::English);
+        let (msg, warn) =
+            format_kill_report(&os, &report, &|_| None, &HashMap::new(), Locale::English);
         assert!(warn);
         assert!(msg.contains("1 terminated"));
         assert!(msg.contains("access denied"));
@@ -1347,7 +1350,8 @@ mod tests {
         // Each parent was nudged exactly once despite multiple settlement polls.
         assert_eq!(*os.nudges.borrow(), vec![60, 50]);
 
-        let (msg, warn) = format_kill_report(&os, &report, &|_| None, &HashMap::new(), Locale::English);
+        let (msg, warn) =
+            format_kill_report(&os, &report, &|_| None, &HashMap::new(), Locale::English);
         assert!(warn);
         assert!(msg.contains("1 zombie(s) reaped"));
         assert!(msg.contains("bad_parent (60) did not reap it"));
@@ -1413,12 +1417,20 @@ mod tests {
         let subreaper = pinfo(200, "new_subreaper", 20, 10);
 
         let empty = BTreeSet::new();
-        let entries = list_zombies(&os, &[subreaper.clone(), z.clone()], &ProtectionPolicy::with_self_pid(&empty, 999));
+        let entries = list_zombies(
+            &os,
+            &[subreaper.clone(), z.clone()],
+            &ProtectionPolicy::with_self_pid(&empty, 999),
+        );
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].parent, Some((200, "new_subreaper".into())));
 
         let locked = BTreeSet::from(["new_subreaper".to_string()]);
-        let entries = list_zombies(&os, &[subreaper, z], &ProtectionPolicy::with_self_pid(&locked, 999));
+        let entries = list_zombies(
+            &os,
+            &[subreaper, z],
+            &ProtectionPolicy::with_self_pid(&locked, 999),
+        );
         assert_eq!(entries[0].parent, None);
     }
 

@@ -136,11 +136,13 @@ impl<'a> ProcessIndex<'a> {
         }
     }
 
+    #[cfg(test)]
     pub fn proc(&self, pid: u32) -> Option<&'a ProcInfo> {
         self.by_pid.get(&pid).map(|&i| &self.procs[i])
     }
 
     /// Ancestors of `pid` from root down to its immediate parent (cycle-guarded).
+    #[cfg(test)]
     pub fn ancestry(&self, pid: u32) -> Vec<u32> {
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
@@ -157,6 +159,7 @@ impl<'a> ProcessIndex<'a> {
     }
 
     /// All descendants of `root` (including `root`), cycle-guarded.
+    #[cfg(test)]
     pub fn descendants(&self, root: u32) -> Vec<u32> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -482,7 +485,8 @@ impl<'a> ProcessGraph<'a> {
     }
 }
 
-/// Convenience helper for standalone callers/tests that only need `lineage`.
+/// Convenience helper for standalone tests that only need `lineage`.
+#[cfg(test)]
 pub fn lineage(
     procs: &[ProcInfo],
     locked: &dyn Fn(&ProcInfo) -> bool,
@@ -737,9 +741,7 @@ pub fn invoker_of<'a>(
     let label = if parts.is_empty() {
         if from_desktop {
             "desktop".to_string()
-        } else if p.raw_ppid == 1
-            || lookup(p.raw_ppid).is_some_and(|a| a.name_lower == "systemd")
-        {
+        } else if p.raw_ppid == 1 || lookup(p.raw_ppid).is_some_and(|a| a.name_lower == "systemd") {
             locale
                 .text("sistema (systemd)", "system (systemd)")
                 .to_string()

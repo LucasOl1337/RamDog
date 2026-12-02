@@ -271,6 +271,7 @@ pub fn launcher_label(label: String, locale: Locale) -> String {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn open_url(url: &str) {
     #[cfg(windows)]
     let _ = std::process::Command::new("cmd")
@@ -405,10 +406,7 @@ mod tests {
 
     #[test]
     fn launcher_label_translates_known_portuguese_tokens() {
-        assert_eq!(
-            launcher_label("projeto".into(), Locale::English),
-            "project"
-        );
+        assert_eq!(launcher_label("projeto".into(), Locale::English), "project");
         assert_eq!(
             launcher_label("desktop (navegador)".into(), Locale::English),
             "desktop (browser)"
