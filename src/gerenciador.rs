@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 use egui::{Align, Color32, Layout, Rect, RichText, Sense, Stroke, TextureHandle, Vec2};
 
 use crate::kit::{self, fmt_bytes_short, fmt_num};
-use crate::categories::{self, is_critical, Category};
+use crate::categories::{self, Category};
 use crate::config::{Config, Locale};
 use crate::metrics::SysSample;
+use crate::process_control::{CloseTracker, OsProcessControl, ProtectionPolicy};
 use crate::procs::{self, MemStatus, ProcInfo};
 use crate::sampler::{self, SamplerHandle};
 use model::{Entry, Section, SortKey, Win};
@@ -27,8 +28,6 @@ const MIN_W: f32 = 620.0;
 const MIN_H: f32 = 380.0;
 const ROW_H: f32 = 42.0;
 const ICON: f32 = 22.0;
-/// Quanto esperar um app fechar sozinho antes de oferecer o Forçar.
-const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// Em Segundo plano, abaixo disso a linha fica recolhida em "+N pequenos".
 const SMALL_RAM: u64 = 50 * 1024 * 1024;
 const SMALL_CPU: f32 = 0.5;
@@ -223,13 +222,6 @@ impl Palette {
 
 // ---------- estado ----------
 
-/// Pedido de fechar em andamento: quem era (PID + criação) e desde quando.
-struct Closing {
-    name: String,
-    identities: Vec<(u32, i64)>,
-    at: Instant,
-}
-
 struct Gerenciador {
     cfg: Config,
     pal: Palette,
@@ -249,7 +241,7 @@ struct Gerenciador {
     desc: bool,
     show_system: bool,
     show_small: bool,
-    closing: HashMap<String, Closing>,
+    closing: CloseTracker,
     confirm: Option<String>,
     status: Option<(Instant, String, bool)>,
     list_rect: Option<Rect>,
@@ -299,7 +291,7 @@ impl Gerenciador {
             desc: true,
             show_system: false,
             show_small: false,
-            closing: HashMap::new(),
+            closing: CloseTracker::default(),
             confirm: None,
             status: None,
             list_rect: None,
@@ -353,12 +345,10 @@ impl Gerenciador {
             .collect();
         let cats = categories::classify(&self.procs, &overrides);
         let me = std::process::id();
-        let locked = &self.cfg.locked;
+        let policy = ProtectionPolicy::with_self_pid(&self.cfg.locked, me);
         let home = std::env::var("HOME").ok();
         let mem = |p: &ProcInfo| Some(mem_of(p));
-        let protected = |p: &ProcInfo| {
-            is_critical(&p.name_lower, p.pid) || locked.contains(&p.name_lower) || p.pid == me
-        };
+        let protected = |p: &ProcInfo| policy.is_locked(p);
         let cwd = |pid: u32| {
             self.idx
                 .get(&pid)
@@ -390,20 +380,7 @@ impl Gerenciador {
         self.entries = entries;
 
         // Quem pediu para fechar e já saiu vira aviso; quem segue vivo continua marcado.
-        let alive = |ids: &[(u32, i64)], idx: &HashMap<u32, usize>, procs: &[ProcInfo]| {
-            ids.iter().any(|(pid, created)| {
-                idx.get(pid)
-                    .is_some_and(|&i| procs[i].create_time == *created)
-            })
-        };
-        let mut done = Vec::new();
-        for (key, c) in &self.closing {
-            if !alive(&c.identities, &self.idx, &self.procs) {
-                done.push((key.clone(), c.name.clone()));
-            }
-        }
-        for (key, name) in done {
-            self.closing.remove(&key);
+        for (key, name) in self.closing.poll_finished(&self.procs, &self.idx) {
             if self.selected.as_deref() == Some(key.as_str()) {
                 self.selected = None;
             }
@@ -449,14 +426,6 @@ impl Gerenciador {
             .collect()
     }
 
-    fn alive(&self, pid: u32, created: i64) -> bool {
-        self.idx
-            .get(&pid)
-            .is_some_and(|&i| self.procs[i].create_time == created)
-            && std::path::Path::new(&format!("/proc/{pid}")).exists()
-            || (!cfg!(target_os = "linux") && self.idx.contains_key(&pid))
-    }
-
     // ---------- ações ----------
 
     fn show(&mut self, e: &Entry) {
@@ -474,119 +443,49 @@ impl Gerenciador {
     /// Fechar educado: pede às janelas para fechar (o app pode perguntar se salva) ou,
     /// sem janela, manda SIGTERM. O Forçar só aparece se não sair em alguns segundos.
     fn close(&mut self, e: &Entry) {
-        if e.protected {
-            let msg = if self.pt() {
-                format!("{} é protegido: o RamDog não fecha", e.name)
-            } else {
-                format!("{} is protected: RamDog will not close it", e.name)
-            };
-            self.toast(msg, true);
-            return;
-        }
-        let mut errs = Vec::new();
-        if e.windows.is_empty() {
-            for &(pid, created) in &e.identities {
-                if !self.alive(pid, created) || self.is_protected_pid(pid) {
-                    continue;
-                }
-                if let procs::KillOutcome::Denied | procs::KillOutcome::Failed(_) =
-                    procs::terminate(pid)
-                {
-                    errs.push(pid);
-                }
-            }
-        } else {
-            for w in &e.windows {
-                if let Err(err) = close_window(&w.address, self.cfg.locale) {
-                    errs.push(w.pid);
-                    self.toast(err, true);
-                }
-            }
-        }
-        self.closing.insert(
-            e.key.clone(),
-            Closing {
-                name: e.name.clone(),
-                identities: e.identities.clone(),
-                at: Instant::now(),
-            },
+        let policy = ProtectionPolicy::new(&self.cfg.locked);
+        let locale = self.cfg.locale;
+        let wins: Vec<(String, u32)> = e
+            .windows
+            .iter()
+            .map(|w| (w.address.clone(), w.pid))
+            .collect();
+        let (toast, force_sample) = self.closing.close_entry(
+            &OsProcessControl,
+            &policy,
+            &e.key,
+            &e.name,
+            e.protected,
+            &e.identities,
+            &wins,
+            &|pid| self.idx.get(&pid).map(|&i| &self.procs[i]),
+            |addr| close_window(addr, locale),
+            Instant::now(),
+            locale,
         );
-        self.sampler.force.store(true, Ordering::Relaxed);
-        if !errs.is_empty() && e.windows.is_empty() {
-            let msg = if self.pt() {
-                format!("{}: sem permissão para {}", e.name, plural_pt(errs.len()))
-            } else {
-                format!("{}: no permission for {}", e.name, plural_en(errs.len()))
-            };
-            self.toast(msg, true);
+        if force_sample {
+            self.sampler.force.store(true, Ordering::Relaxed);
         }
-    }
-
-    fn is_protected_pid(&self, pid: u32) -> bool {
-        match self.idx.get(&pid) {
-            Some(&i) => {
-                let p = &self.procs[i];
-                is_critical(&p.name_lower, p.pid)
-                    || self.cfg.locked.contains(&p.name_lower)
-                    || p.pid == std::process::id()
-            }
-            None => true,
+        if let Some((msg, err)) = toast {
+            self.toast(msg, err);
         }
     }
 
     /// SIGKILL em todos os membros não protegidos, depois da confirmação.
     fn force(&mut self, e: &Entry) {
-        let (mut killed, mut skipped, mut denied) = (0, 0, 0);
-        for &(pid, created) in &e.identities {
-            if !self.alive(pid, created) {
-                continue;
-            }
-            if self.is_protected_pid(pid) {
-                skipped += 1;
-                continue;
-            }
-            match procs::kill(pid) {
-                procs::KillOutcome::Signaled | procs::KillOutcome::AlreadyGone => killed += 1,
-                _ => denied += 1,
-            }
-        }
-        self.closing.insert(
-            e.key.clone(),
-            Closing {
-                name: e.name.clone(),
-                identities: e.identities.clone(),
-                at: Instant::now() - CLOSE_GRACE,
-            },
+        let policy = ProtectionPolicy::new(&self.cfg.locked);
+        let (msg, err) = self.closing.force_entry(
+            &OsProcessControl,
+            &policy,
+            &e.key,
+            &e.name,
+            &e.identities,
+            &|pid| self.idx.get(&pid).map(|&i| &self.procs[i]),
+            Instant::now(),
+            self.cfg.locale,
         );
         self.sampler.force.store(true, Ordering::Relaxed);
-        let mut msg = if self.pt() {
-            format!(
-                "{}: {} à força",
-                e.name,
-                if killed == 1 {
-                    "1 processo fechado".to_string()
-                } else {
-                    format!("{killed} processos fechados")
-                }
-            )
-        } else {
-            format!("{}: force-quit {}", e.name, plural_en(killed))
-        };
-        if skipped > 0 {
-            msg.push_str(&if self.pt() {
-                format!(", {skipped} protegido(s) poupado(s)")
-            } else {
-                format!(", {skipped} protected skipped")
-            });
-        }
-        if denied > 0 {
-            msg.push_str(&if self.pt() {
-                format!(", {denied} sem permissão")
-            } else {
-                format!(", {denied} denied")
-            });
-        }
-        self.toast(msg, denied > 0);
+        self.toast(msg, err);
     }
 
     /// Abre a lista completa já no processo principal do app.
@@ -1089,10 +988,11 @@ impl Gerenciador {
         // nome + detalhe
         let text_x = icon_rect.right() + 10.0;
         let name_w = (n.right() - text_x).max(40.0);
-        let closing = self.closing.get(&e.key);
-        let late = closing.is_some_and(|c| c.at.elapsed() >= CLOSE_GRACE);
+        let now = Instant::now();
+        let is_closing = self.closing.is_closing(&e.key);
+        let late = self.closing.is_late(&e.key, now);
         let mut tag: Option<(String, Color32)> = None;
-        if let Some(_) = closing {
+        if is_closing {
             tag = Some(if late {
                 (
                     self.t("não respondeu", "not responding").to_string(),
@@ -1318,11 +1218,8 @@ impl Gerenciador {
             let has = sel.is_some();
             let has_win = sel.as_ref().is_some_and(|e| !e.windows.is_empty());
             let closable = sel.as_ref().is_some_and(|e| !e.protected);
-            let late = sel.as_ref().is_some_and(|e| {
-                self.closing
-                    .get(&e.key)
-                    .is_some_and(|c| c.at.elapsed() >= CLOSE_GRACE)
-            });
+            let now = Instant::now();
+            let late = sel.as_ref().is_some_and(|e| self.closing.is_late(&e.key, now));
             if ui
                 .add_enabled(has_win, egui::Button::new(self.t("Mostrar", "Show")))
                 .on_hover_text(self.t("Enter ou duplo clique", "Enter or double-click"))
@@ -1484,11 +1381,7 @@ impl eframe::App for Gerenciador {
             egui::StrokeKind::Inside,
         );
         self.resize_grip(ctx);
-        if self
-            .closing
-            .values()
-            .any(|c| c.at.elapsed() < CLOSE_GRACE + Duration::from_millis(200))
-        {
+        if self.closing.has_active_grace(Instant::now()) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
@@ -1630,11 +1523,10 @@ fn dump() {
     let cats = categories::classify(&procs, &overrides);
     let idx: HashMap<u32, usize> = procs.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
     let me = std::process::id();
+    let policy = ProtectionPolicy::with_self_pid(&cfg.locked, me);
     let home = std::env::var("HOME").ok();
     let mem = |p: &ProcInfo| Some(mem_of(p));
-    let protected = |p: &ProcInfo| {
-        is_critical(&p.name_lower, p.pid) || cfg.locked.contains(&p.name_lower) || p.pid == me
-    };
+    let protected = |p: &ProcInfo| policy.is_locked(p);
     let cwd = |pid: u32| idx.get(&pid).and_then(|&i| procs[i].cwd.clone());
     let app_name = |exe: &str, class: &str| app_name(exe, class);
     let mut entries = model::build(&model::Inputs {

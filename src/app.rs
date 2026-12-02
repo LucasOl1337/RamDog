@@ -14,7 +14,7 @@ use egui::{Align, Color32, Layout, Rect, RichText, Stroke, StrokeKind, TextureHa
 use egui_extras::{Column, TableBuilder, TableRow};
 
 use crate::boot::Boot;
-use crate::categories::{is_critical, Category};
+use crate::categories::Category;
 use crate::clean::Clean;
 use crate::config::{Config, Locale, MemMetric, Tool, ViewMode};
 use crate::drains::Drains;
@@ -30,6 +30,7 @@ use crate::kit::{
 use crate::knowledge;
 use crate::metrics::SysSample;
 use crate::pressure::{self, StealKind};
+use crate::process_control::{self, ActionFeedback, OsProcessControl, ProtectionPolicy};
 use crate::process_graph::{self, ProcessGraph};
 use crate::procs::{self, ProcInfo};
 use crate::sampler::{self, SamplerHandle};
@@ -294,16 +295,11 @@ impl App {
         self.refresh_services();
         let evs = {
             let metric = self.cfg.mem_metric;
-            let locked = &self.cfg.locked;
-            let me = std::process::id();
+            let policy = ProtectionPolicy::new(&self.cfg.locked);
             let table = &self.table;
             let graph = ProcessGraph::build(
                 table.procs(),
-                &|p| {
-                    is_critical(&p.name_lower, p.pid)
-                        || locked.contains(&p.name_lower)
-                        || p.pid == me
-                },
+                &|p| policy.is_locked(p),
                 &|pid| table.cat(pid),
             );
             self.sweep
@@ -432,10 +428,12 @@ impl App {
         self.table.cat(pid)
     }
 
+    fn policy(&self) -> ProtectionPolicy<'_> {
+        ProtectionPolicy::new(&self.cfg.locked)
+    }
+
     fn is_locked(&self, p: &ProcInfo) -> bool {
-        is_critical(&p.name_lower, p.pid)
-            || self.cfg.locked.contains(&p.name_lower)
-            || p.pid == std::process::id()
+        self.policy().is_locked(p)
     }
 
     /// Lista e Categorias juntam os processos do mesmo app; a Árvore mostra quem abriu
@@ -538,472 +536,67 @@ impl App {
 
     // ---------- ações ----------
 
-    /// Encerra um processo (e, com `tree`, os descendentes dele) na hora.
-    ///
-    /// Não há caixa de confirmação: o RamDog mostra quanto cada linha come antes do clique,
-    /// e um diálogo que se responde no automático não protege ninguém — só atrasa. O lock
-    /// é a proteção de verdade, e ele é verificado aqui.
+    fn apply_feedback(&mut self, fb: ActionFeedback) {
+        if let Some(pid) = fb.select_pid {
+            self.selected = Some(pid);
+        }
+        if fb.refresh_snapshot {
+            self.after_kill();
+        }
+        self.toast(fb.message, fb.is_error);
+    }
+
     fn request_kill(&mut self, pid: u32, tree: bool) {
-        let Some(p) = self.proc(pid).cloned() else {
-            self.toast(
-                format!(
-                    "PID {pid} {}",
-                    self.cfg.locale.text("já tinha saído", "had already exited")
-                ),
-                false,
-            );
-            self.after_kill();
-            return;
+        let descendants = if tree {
+            self.table.descendants(pid)
+        } else {
+            Vec::new()
         };
-        let mut pids = vec![];
-        let mut skipped_locked = 0;
-        if self.is_locked(&p) {
-            self.toast(
-                format!(
-                    "{} {}",
-                    identity::of(&p).label,
-                    self.cfg
-                        .locale
-                        .text("está protegido (lock)", "is protected (lock)")
-                ),
-                true,
-            );
-            return;
-        }
-        if p.kernel_state == Some('Z') {
-            self.request_reap_zombie(&p, tree);
-            return;
-        }
-        pids.push((
-            p.pid,
-            p.create_time,
-            identity::of(&p).label,
-            self.mem_of(&p),
-        ));
-        if tree {
-            for d in self.table.descendants(pid) {
-                if let Some(c) = self.proc(d) {
-                    if self.is_locked(c) {
-                        skipped_locked += 1;
-                    } else {
-                        pids.push((c.pid, c.create_time, identity::of(c).label, self.mem_of(c)));
-                    }
-                }
-            }
-        }
-        self.execute_kill(pids, skipped_locked);
+        let policy = self.policy();
+        let fb = process_control::kill_single_or_tree(
+            &OsProcessControl,
+            &policy,
+            pid,
+            tree,
+            &descendants,
+            &|id| self.table.proc(id),
+            &|p| self.table.mem_of(p),
+            &self.seen_names,
+            self.cfg.locale,
+        );
+        self.apply_feedback(fb);
     }
 
-    /// Nome de um PID para mensagem: da amostra, do histórico de nomes ou direto do kernel.
-    fn name_for(&self, pid: u32) -> String {
-        if let Some(p) = self.proc(pid) {
-            return identity::of(p).label;
-        }
-        if let Some(n) = procs::comm_of(pid) {
-            return n;
-        }
-        self.seen_names
-            .get(&pid)
-            .cloned()
-            .unwrap_or_else(|| format!("PID {pid}"))
-    }
-
-    /// Quem segura um zumbi agora: pai vivo (nome, pid) ou `None` quando o pai é o init /
-    /// já saiu e o recolhimento é automático. Lê o kernel, não a amostra: o zumbi pode ter
-    /// sido reparentado depois que o pai original morreu.
     fn zombie_holder(&self, pid: u32, sampled_ppid: u32) -> Option<(String, u32)> {
-        let ppid = match procs::live_state(pid) {
-            Some(('Z', ppid)) => ppid,
-            Some(_) => return None,
-            None => return None,
-        };
-        let ppid = if ppid != 0 { ppid } else { sampled_ppid };
-        if ppid <= 1 {
-            return None;
-        }
-        Some((self.name_for(ppid), ppid))
+        process_control::zombie_holder(
+            &OsProcessControl,
+            pid,
+            sampled_ppid,
+            &|id| self.table.proc(id),
+            &self.seen_names,
+        )
     }
 
-    /// Zombie: o kernel aceita SIGTERM/SIGKILL num processo `Z` (retorna 0) e nada acontece,
-    /// porque ele já morreu — o que falta é o pai chamar `wait`. Sem Shift, cutuca o pai com
-    /// SIGCHLD e confere; com Shift (ou se o pai já sumiu), finaliza o pai, que é quem segura.
-    ///
-    /// Em qualquer caso a mensagem diz o essencial: um zumbi não ocupa memória. Quem quer a
-    /// linha sumindo tem dois caminhos, os dois nomeados aqui e no painel de detalhes.
-    fn request_reap_zombie(&mut self, p: &ProcInfo, kill_parent: bool) {
-        let label = identity::of(p).label;
-        let sampled_ppid = if p.ppid != 0 { p.ppid } else { p.raw_ppid };
-        let Some((pname, ppid)) = self.zombie_holder(p.pid, sampled_ppid) else {
-            let msg = if self.cfg.locale == Locale::Portuguese {
-                format!(
-                    "{label} ({}) é zumbi e o pai já saiu: o init recolhe sozinho em instantes",
-                    p.pid
-                )
-            } else {
-                format!(
-                    "{label} ({}) is a zombie and its parent exited: init will reap it shortly",
-                    p.pid
-                )
-            };
-            self.toast(msg, false);
-            self.after_kill();
-            return;
-        };
-        let pname = format!("{pname} ({ppid})");
-        if kill_parent {
-            let Some(parent) = self.proc(ppid).cloned() else {
-                // O pai existe no kernel mas ainda não entrou numa amostra: sinal direto.
-                match procs::terminate(ppid) {
-                    procs::KillOutcome::Signaled | procs::KillOutcome::AlreadyGone => {
-                        let msg = if self.cfg.locale == Locale::Portuguese {
-                            format!("pai {pname} finalizado; o zumbi {label} some em instantes")
-                        } else {
-                            format!(
-                                "parent {pname} terminated; zombie {label} will disappear shortly"
-                            )
-                        };
-                        self.toast(msg, false)
-                    }
-                    procs::KillOutcome::Denied => {
-                        let msg = if self.cfg.locale == Locale::Portuguese {
-                            format!("sem permissão para finalizar o pai {pname}")
-                        } else {
-                            format!("permission denied while terminating parent {pname}")
-                        };
-                        self.toast(msg, true)
-                    }
-                    other => {
-                        let msg = if self.cfg.locale == Locale::Portuguese {
-                            format!("falha ao finalizar o pai {pname}: {other:?}")
-                        } else {
-                            format!("failed to terminate parent {pname}: {other:?}")
-                        };
-                        self.toast(msg, true)
-                    }
-                }
-                self.after_kill();
-                return;
-            };
-            if is_critical(&parent.name_lower, parent.pid) {
-                let msg = if self.cfg.locale == Locale::Portuguese {
-                    format!("{label} é zumbi segurado por {pname}, que é crítico do sistema: não dá para finalizar. Não ocupa memória")
-                } else {
-                    format!("{label} is a zombie held by {pname}, which is system-critical and cannot be terminated. It uses no memory")
-                };
-                self.toast(msg, true);
-                return;
-            }
-            if self.is_locked(&parent) {
-                let msg = if self.cfg.locale == Locale::Portuguese {
-                    format!("{label} é zumbi segurado por {pname}, que está protegido (lock). Não ocupa memória; desproteja o pai para finalizar")
-                } else {
-                    format!("{label} is a zombie held by {pname}, which is protected (lock). It uses no memory; unlock the parent to terminate it")
-                };
-                self.toast(msg, true);
-                return;
-            }
-            let entry = (
-                parent.pid,
-                parent.create_time,
-                identity::of(&parent).label,
-                self.mem_of(&parent),
-            );
-            self.execute_kill(vec![entry], 0);
-            return;
-        }
-        match procs::nudge_parent(ppid) {
-            procs::KillOutcome::Signaled => {}
-            procs::KillOutcome::Denied => {
-                let msg = if self.cfg.locale == Locale::Portuguese {
-                    format!("{label} é zumbi; sem permissão para sinalizar o pai {pname}. Não ocupa memória")
-                } else {
-                    format!("{label} is a zombie; permission denied while signaling parent {pname}. It uses no memory")
-                };
-                self.toast(msg, true);
-                return;
-            }
-            _ => {
-                let msg = if self.cfg.locale == Locale::Portuguese {
-                    format!("{label} é zumbi e o pai {pname} já saiu: o init recolhe em instantes")
-                } else {
-                    format!(
-                        "{label} is a zombie and parent {pname} exited: init will reap it shortly"
-                    )
-                };
-                self.toast(msg, false);
-                self.after_kill();
-                return;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        let still = procs::kernel_state(p.pid) == Some('Z');
-        self.after_kill();
-        if still {
-            // O painel de detalhes tem o botão "Finalizar pai"; selecionar aqui poupa o
-            // usuário de descobrir o Shift.
-            self.selected = Some(p.pid);
-            let msg = if self.cfg.locale == Locale::Portuguese {
-                format!("{label} ({}) já morreu e não ocupa memória. A linha fica porque {pname} não recolheu: some quando ele recolher ou for finalizado (Shift+✖ ou o botão no painel)", p.pid)
-            } else {
-                format!("{label} ({}) is already dead and uses no memory. Its row remains because {pname} has not reaped it; it disappears when the parent reaps it or is terminated (Shift+✖ or the button in the details panel)", p.pid)
-            };
-            self.toast(msg, true);
-        } else {
-            let msg = if self.cfg.locale == Locale::Portuguese {
-                format!("zumbi {label} ({}) recolhido por {pname}", p.pid)
-            } else {
-                format!("zombie {label} ({}) reaped by {pname}", p.pid)
-            };
-            self.toast(msg, false);
-        }
-    }
-
-    /// Encerra todos os processos de um app agrupado.
-    ///
-    /// Ao contrário do "finalizar árvore", aqui não há relação de parentesco: são os
-    /// processos que compartilham o executável, que é o que a linha mostra somado. Um
-    /// processo protegido (lock) não entra na lista e nem impede o resto — mas se *todos*
-    /// forem protegidos a ação vira um aviso, não um kill silenciosamente vazio.
     fn request_kill_app(&mut self, gi: usize) {
-        let Some(g) = self.table.group(gi) else { return };
-        let (name, count) = (g.name.clone(), g.pids.len());
-        let mut pids = Vec::new();
-        let mut skipped = 0;
-        for &pid in &g.pids {
-            match self.proc(pid) {
-                Some(p) if self.is_locked(p) => skipped += 1,
-                Some(p) => pids.push((p.pid, p.create_time, identity::of(p).label, self.mem_of(p))),
-                None => {}
-            }
-        }
-        if pids.is_empty() {
-            let msg = if self.cfg.locale == Locale::Portuguese {
-                format!("{name}: todos os {count} processos estão protegidos (lock)")
-            } else {
-                format!("{name}: all {count} processes are protected (lock)")
-            };
-            self.toast(msg, true);
+        let Some((name, pids)) = self
+            .table
+            .group(gi)
+            .map(|g| (g.name.clone(), g.pids.clone()))
+        else {
             return;
-        }
-        self.execute_kill(pids, skipped);
-    }
-
-    /// Mata a lista e resume o estrago na barra de status. `skipped_locked` são os que o
-    /// lock poupou pelo caminho — dizer só "3 finalizados" quando eram 5 esconde o motivo.
-    ///
-    /// Depois do SIGKILL espera o kernel recolher. Quem vira `Z` nesse meio tempo morreu de
-    /// verdade, mas o pai não chamou `wait`: o RamDog cutuca o pai (SIGCHLD) e, se a linha
-    /// continuar, diz quem está segurando. Antes isso era "1 finalizado" seguido de uma linha
-    /// que não saía nunca, e o clique seguinte caía na mensagem de zumbi sem contexto.
-    fn execute_kill(&mut self, pids: Vec<(u32, i64, String, u64)>, skipped_locked: usize) {
-        let english = self.cfg.locale == Locale::English;
-        let mut signaled = 0;
-        let mut gone = 0;
-        let mut freed = 0u64;
-        let mut errs: Vec<String> = Vec::new();
-        let mut pending = Vec::new();
-        // (pid, nome, ppid amostrado) de quem já era zumbi antes do clique: sinal nele não
-        // faz nada, então nem tenta — vai direto para o acerto com o pai.
-        let mut zombies: Vec<(u32, String, u32)> = Vec::new();
-        for (pid, created, name, ram) in &pids {
-            if !pid_still_same(*pid, *created) {
-                gone += 1;
-                continue;
-            }
-            if let Some(('Z', ppid)) = procs::live_state(*pid) {
-                zombies.push((*pid, name.clone(), ppid));
-                continue;
-            }
-            match procs::terminate(*pid) {
-                procs::KillOutcome::Signaled => pending.push((*pid, *created, name.clone(), *ram)),
-                procs::KillOutcome::AlreadyGone => gone += 1,
-                procs::KillOutcome::Denied => errs.push(if english {
-                    format!("{name} ({pid}): access denied")
-                } else {
-                    format!("{name} ({pid}): acesso negado")
-                }),
-                procs::KillOutcome::Invalid => errs.push(if english {
-                    format!("{name} ({pid}): invalid PID")
-                } else {
-                    format!("{name} ({pid}): PID inválido")
-                }),
-                procs::KillOutcome::Failed(e) => errs.push(format!("{name} ({pid}): {e}")),
-            }
-        }
-        if !pending.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-        }
-        let mut killed: Vec<(u32, String, u32)> = Vec::new();
-        for (pid, created, name, ram) in pending {
-            if !pid_still_same(pid, created) {
-                signaled += 1;
-                freed += ram;
-                continue;
-            }
-            match procs::kill(pid) {
-                procs::KillOutcome::Signaled | procs::KillOutcome::AlreadyGone => {
-                    signaled += 1;
-                    freed += ram;
-                    killed.push((pid, name, 0));
-                }
-                procs::KillOutcome::Denied => errs.push(if english {
-                    format!("{name} ({pid}): access denied")
-                } else {
-                    format!("{name} ({pid}): acesso negado")
-                }),
-                procs::KillOutcome::Invalid => errs.push(if english {
-                    format!("{name} ({pid}): invalid PID")
-                } else {
-                    format!("{name} ({pid}): PID inválido")
-                }),
-                procs::KillOutcome::Failed(e) => errs.push(format!("{name} ({pid}): {e}")),
-            }
-        }
-        killed.extend(zombies.iter().cloned());
-        let held = self.settle_zombies(&killed);
-        self.after_kill();
-        let poupados = if skipped_locked > 0 {
-            match (english, skipped_locked) {
-                (true, 1) => ", 1 protected process skipped".to_string(),
-                (true, n) => format!(", {n} protected processes skipped"),
-                (false, 1) => ", 1 protegido poupado".to_string(),
-                (false, n) => format!(", {n} protegidos poupados"),
-            }
-        } else {
-            String::new()
         };
-        let mut parts = Vec::new();
-        if signaled > 0 {
-            parts.push(if english {
-                format!("{signaled} terminated, ~{} freed", fmt_bytes(freed, self.cfg.locale))
-            } else {
-                format!("{signaled} finalizado(s), ~{} liberados", fmt_bytes(freed, self.cfg.locale))
-            });
-        }
-        if gone > 0 {
-            parts.push(if english {
-                format!("{gone} had already exited")
-            } else {
-                format!("{gone} já tinham saído")
-            });
-        }
-        // Zumbis que já eram zumbis e o pai recolheu no cutucão: contam como resolvidos.
-        let reaped = zombies
-            .iter()
-            .filter(|(pid, _, _)| !held.iter().any(|h| h.0 == *pid))
-            .count();
-        if reaped > 0 {
-            parts.push(if english {
-                format!("{reaped} zombie(s) reaped by the parent")
-            } else {
-                format!("{reaped} zumbi(s) recolhido(s) pelo pai")
-            });
-        }
-        if parts.is_empty() && errs.is_empty() && held.is_empty() {
-            parts.push(
-                self.cfg
-                    .locale
-                    .text("nada a encerrar", "nothing to terminate")
-                    .into(),
-            );
-        }
-        let mut msg = parts.join(", ");
-        let mut warn = false;
-        if !held.is_empty() {
-            warn = true;
-            if !msg.is_empty() {
-                msg.push_str("; ");
-            }
-            msg.push_str(&self.held_zombies_note(&held));
-        }
-        if !errs.is_empty() {
-            warn = true;
-            if !msg.is_empty() {
-                msg.push_str("; ");
-            }
-            msg.push_str(&format!(
-                "{} {}: {}",
-                errs.len(),
-                self.cfg.locale.text("falha(s)", "failure(s)"),
-                errs[0]
-            ));
-            if errs.len() > 1 {
-                msg.push_str(&format!(" (+{})", errs.len() - 1));
-            }
-        }
-        msg.push_str(&poupados);
-        self.toast(msg, warn);
-    }
-
-    /// Espera até ~400 ms os PIDs recém-mortos sumirem. Quem aparece como `Z` recebe um
-    /// SIGCHLD no pai (uma vez por pai); devolve quem continuou zumbi: (pid, nome, ppid).
-    fn settle_zombies(&self, killed: &[(u32, String, u32)]) -> Vec<(u32, String, u32)> {
-        if killed.is_empty() {
-            return Vec::new();
-        }
-        let deadline = Instant::now() + std::time::Duration::from_millis(400);
-        let mut nudged: HashSet<u32> = HashSet::new();
-        let mut held = Vec::new();
-        loop {
-            held.clear();
-            let mut settling = false;
-            for (pid, name, sampled_ppid) in killed {
-                match procs::live_state(*pid) {
-                    None => {}
-                    Some(('Z', ppid)) => {
-                        let ppid = if ppid != 0 { ppid } else { *sampled_ppid };
-                        if ppid > 1 && nudged.insert(ppid) {
-                            let _ = procs::nudge_parent(ppid);
-                        }
-                        // Pai é o init (ou sumiu): recolhe sozinho, não é caso para avisar.
-                        if ppid > 1 {
-                            held.push((*pid, name.clone(), ppid));
-                        }
-                        settling = true;
-                    }
-                    // SIGKILL entregue mas ainda saindo (memória grande, estado D): espera.
-                    Some(_) => settling = true,
-                }
-            }
-            if !settling || Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(40));
-        }
-        held
-    }
-
-    /// Frase da barra de status para zumbis que o pai não recolheu, agrupada por pai.
-    fn held_zombies_note(&self, held: &[(u32, String, u32)]) -> String {
-        let english = self.cfg.locale == Locale::English;
-        let mut by_parent: Vec<(u32, Vec<&(u32, String, u32)>)> = Vec::new();
-        for h in held {
-            match by_parent.iter_mut().find(|(pp, _)| *pp == h.2) {
-                Some((_, list)) => list.push(h),
-                None => by_parent.push((h.2, vec![h])),
-            }
-        }
-        let mut parts = Vec::new();
-        for (ppid, list) in by_parent {
-            let pname = self.name_for(ppid);
-            let who = if list.len() == 1 {
-                format!("{} ({})", list[0].1, list[0].0)
-            } else if english {
-                format!("{} processes ({})", list.len(), list[0].1)
-            } else {
-                format!("{} processos ({})", list.len(), list[0].1)
-            };
-            parts.push(if english {
-                format!("{who} exited but remained a zombie: {pname} ({ppid}) did not reap it")
-            } else {
-                format!("{who} morreu mas ficou como zumbi: {pname} ({ppid}) não recolheu")
-            });
-        }
-        if english {
-            format!("{}. Zombies use no memory; they disappear when the parent reaps them or is terminated (select the row: the details panel has the button)", parts.join("; "))
-        } else {
-            format!("{}. Zumbi não ocupa memória; some quando o pai recolher ou for finalizado (selecione a linha: o painel tem o botão)", parts.join("; "))
-        }
+        let policy = self.policy();
+        let fb = process_control::kill_app_group(
+            &OsProcessControl,
+            &policy,
+            &name,
+            &pids,
+            &|id| self.table.proc(id),
+            &|p| self.table.mem_of(p),
+            &self.seen_names,
+            self.cfg.locale,
+        );
+        self.apply_feedback(fb);
     }
 
     fn after_kill(&mut self) {
@@ -1889,23 +1482,12 @@ impl App {
                 Vec::new()
             }
             ViewMode::Clean => {
-                // A Limpeza precisa da métrica de RAM escolhida e do lock do usuário, sem
-                // conhecer o App: recebe os dois como closures.
-                let metric = self.cfg.mem_metric;
-                let locked = self.cfg.locked.clone();
-                let me = std::process::id();
-                let mem = move |p: &ProcInfo| metric_of(metric, p);
-                let is_locked = move |p: &ProcInfo| {
-                    is_critical(&p.name_lower, p.pid)
-                        || locked.contains(&p.name_lower)
-                        || p.pid == me
-                };
+                let policy = ProtectionPolicy::new(&self.cfg.locked);
                 self.clean.ui(
                     ui,
                     self.table.procs(),
                     self.table.mem(),
-                    &mem,
-                    &is_locked,
+                    &policy,
                     self.cfg.locale,
                 )
             }
@@ -1929,11 +1511,6 @@ impl App {
         for action in actions {
             match action {
                 AddonAction::Kill(pids) => {
-                    // Every addon kill passes through the same lock filter before executing.
-                    let pids: Vec<u32> = pids
-                        .into_iter()
-                        .filter(|pid| self.proc(*pid).is_some_and(|p| !self.is_locked(p)))
-                        .collect();
                     if !pids.is_empty() {
                         self.request_kill_many(&pids);
                     }
@@ -1944,30 +1521,19 @@ impl App {
         }
     }
 
-    /// Finaliza uma lista de PIDs vinda de um addon.
+    /// Finaliza uma lista de PIDs vinda de um addon ou do Super botão.
     fn request_kill_many(&mut self, pids: &[u32]) {
-        let list: Vec<(u32, i64, String, u64)> = pids
-            .iter()
-            .filter_map(|pid| {
-                self.proc(*pid)
-                    .map(|p| (p.pid, p.create_time, identity::of(p).label, self.mem_of(p)))
-            })
-            .collect();
-        if list.is_empty() {
-            self.toast(
-                self.cfg
-                    .locale
-                    .text(
-                        "esses processos já tinham saído",
-                        "those processes had already exited",
-                    )
-                    .into(),
-                false,
-            );
-            self.after_kill();
-            return;
-        }
-        self.execute_kill(list, 0);
+        let policy = self.policy();
+        let fb = process_control::kill_batch(
+            &OsProcessControl,
+            &policy,
+            pids,
+            &|id| self.table.proc(id),
+            &|p| self.table.mem_of(p),
+            &self.seen_names,
+            self.cfg.locale,
+        );
+        self.apply_feedback(fb);
     }
 
     /// Cabeçalho de coluna numérica: alinhado à direita, igual aos valores embaixo.
@@ -2459,7 +2025,7 @@ impl App {
                             let task = identity::of(&p);
                             let cat = self.cat(pid);
                             let locked = self.is_locked(&p);
-                            let critical = is_critical(&p.name_lower, p.pid);
+                            let critical = ProtectionPolicy::is_critical(&p.name_lower, p.pid);
                             let selected = self.selected == Some(pid);
                             row.set_selected(selected);
                             let text_color = if dim { Color32::from_gray(120) } else { ui_text_color(ui_dark()) };
@@ -3422,7 +2988,7 @@ impl App {
             return;
         };
         let locked = self.is_locked(&p);
-        let critical = is_critical(&p.name_lower, p.pid);
+        let critical = ProtectionPolicy::is_critical(&p.name_lower, p.pid);
         // Só enquanto existe: depois de finalizar o pai, o `selected_keep` ainda diz `Z`.
         let zombie = alive.is_some() && p.kernel_state == Some('Z');
         let holder = if zombie {
@@ -5384,11 +4950,6 @@ impl App {
             }
         }
         if kill {
-            // A classificação é da última amostra; confere o lock de novo.
-            let pids: Vec<u32> = pids
-                .into_iter()
-                .filter(|pid| self.proc(*pid).is_some_and(|p| !self.is_locked(p)))
-                .collect();
             self.request_kill_many(&pids);
             self.purge_open = false;
         }
@@ -5648,18 +5209,6 @@ fn cmd_args(p: &ProcInfo, locale: Locale) -> String {
         .parent()
         .map(|d| d.display().to_string())
         .unwrap_or_else(|| p.exe_path.clone())
-}
-
-fn pid_still_same(pid: u32, _created: i64) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        true
-    }
 }
 
 fn private_memory_text(p: &ProcInfo, locale: Locale) -> String {

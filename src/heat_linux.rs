@@ -16,6 +16,7 @@ use crate::config::Locale;
 use crate::hwtemp::HwTemp;
 use crate::identity::Kind;
 use crate::kit::{fmt_age, AddonAction, MUTED};
+use crate::process_control::ProtectionPolicy;
 use crate::process_graph::{Lineage, Owner, ProcessGraph};
 use crate::procs::ProcInfo;
 
@@ -31,31 +32,6 @@ const SCAN_EVERY: Duration = Duration::from_secs(5);
 const AUTO_AGE: u64 = 2 * 3600;
 const AUTO_CORES: f64 = 0.8;
 const LOG_MAX: usize = 50;
-/// Sessão e desktop: nunca morrem sozinhos, mesmo pendurados no systemd.
-const PROTECTED: &[&str] = &[
-    "hyprland",
-    "xwayland",
-    "uwsm",
-    "waybar",
-    "quickshell",
-    "qs",
-    "walker",
-    "elephant",
-    "mako",
-    "swayosd-server",
-    "hypridle",
-    "hyprpaper",
-    "hyprsunset",
-    "pipewire",
-    "pipewire-pulse",
-    "wireplumber",
-    "systemd",
-    "dbus-daemon",
-    "dbus-broker",
-    "ramdog",
-    "sddm",
-    "fcitx5",
-];
 const TETO_UNIT: &str = "cpu-teto.service";
 const CALMA_UNIT: &str = "ventoinha-calma.service";
 
@@ -103,7 +79,12 @@ pub fn class_of(l: &Lineage, name: &str) -> Class {
     let desk = matches!(l.kind, Kind::Game | Kind::Emulator);
     match &l.owner {
         Owner::Service { .. } if !l.window => Class::Service,
-        Owner::Detached if !l.window && !l.agent_cli && !desk && !PROTECTED.contains(&name) => {
+        Owner::Detached
+            if !l.window
+                && !l.agent_cli
+                && !desk
+                && !ProtectionPolicy::is_auto_kill_protected_name(name) =>
+        {
             Class::Detached
         }
         _ => Class::InUse,
@@ -188,7 +169,7 @@ pub fn auto_targets<'a>(rows: &'a [Row], me: u32) -> Vec<&'a Row> {
                 && r.recent
                     .is_some_and(|(c, s)| s >= RECENT_SPAN && c >= RECENT_CORES)
                 && !r.window
-                && !PROTECTED.contains(&r.name.as_str())
+                && !ProtectionPolicy::is_auto_kill_protected_name(&r.name)
                 && !r.kill.contains(&me)
         })
         .collect()

@@ -15,6 +15,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use egui::{Align, Color32, Layout, RichText};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
 use crate::categories::Category;
 use crate::config::Locale;
 use crate::identity::{self, Kind};

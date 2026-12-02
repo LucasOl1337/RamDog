@@ -1150,19 +1150,13 @@ pub fn enable_debug_privilege() {
 mod procs_unix;
 #[cfg(not(windows))]
 pub use procs_unix::{
-    comm_of, enable_debug_privilege, is_admin, kernel_state, kill, live_state, mem_status,
-    nudge_parent, terminate, Sampler,
+    comm_of, enable_debug_privilege, is_admin, kill, live_state, mem_status, nudge_parent,
+    pid_matches, terminate, Sampler,
 };
 
 #[cfg(windows)]
 pub fn terminate(pid: u32) -> KillOutcome {
     kill(pid)
-}
-
-/// Windows não tem zombie: o estado do kernel não é amostrado.
-#[cfg(windows)]
-pub fn kernel_state(_pid: u32) -> Option<char> {
-    None
 }
 
 #[cfg(windows)]
@@ -1178,6 +1172,34 @@ pub fn live_state(_pid: u32) -> Option<(char, u32)> {
 #[cfg(windows)]
 pub fn comm_of(_pid: u32) -> Option<String> {
     None
+}
+
+/// True iff `pid` still exists and its creation FILETIME matches `expected_create_time`.
+/// When `OpenProcess` is denied on an elevated process, returns `true` so the subsequent
+/// termination attempt reports `Denied` rather than falsely claiming `AlreadyGone`.
+#[cfg(windows)]
+pub fn pid_matches(pid: u32, expected_create_time: i64) -> bool {
+    use windows::Win32::System::Threading::GetProcessTimes;
+    unsafe {
+        let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => OwnedHandle(h),
+            Err(e) => return (e.code().0 as u32 & 0xFFFF) == 5,
+        };
+        if expected_create_time == 0 {
+            return true;
+        }
+        let (mut create, mut exit, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        if GetProcessTimes(h.0, &mut create, &mut exit, &mut kernel, &mut user).is_err() {
+            return true;
+        }
+        let actual = ((create.dwHighDateTime as i64) << 32) | (create.dwLowDateTime as u32 as i64);
+        actual == expected_create_time
+    }
 }
 
 /// Fração do CPU acumulado de um processo novo que cabe na janela desta amostra: 1 se

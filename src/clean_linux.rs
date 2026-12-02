@@ -6,16 +6,15 @@
 //! e nunca recebe caminho ou nome de pacote pela linha de comando — recalcula tudo lá
 //! dentro. Nada passa por shell.
 
-use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use egui::{Color32, RichText};
 
 use crate::config::Locale;
-use crate::identity;
 use crate::kit::{fmt_bytes, fmt_bytes_short, AddonAction, ACCENT, BG, LINE, MUTED, SURFACE};
 use crate::linux::{self, Job};
+use crate::process_control::{self, OsProcessControl, ProtectionPolicy};
 use crate::procs::{MemStatus, ProcInfo};
 
 /// Leitura de `/proc/meminfo`, em bytes.
@@ -634,15 +633,6 @@ pub fn helper(op: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Um zombie e o pai que o segura. A faxina de apps parados é da aba Faxina; aqui fica só
-/// o que ela não resolve: zombie não morre com sinal, quem resolve é o pai.
-struct Zombie {
-    pid: u32,
-    name: String,
-    /// Pai, quando dá para encerrar (não protegido, não o init).
-    parent: Option<(u32, String)>,
-}
-
 pub struct Clean {
     scan: Job<Report>,
     action: Job<String>,
@@ -669,29 +659,12 @@ impl Clean {
         }
     }
 
-    fn zombies(procs: &[ProcInfo], locked: &dyn Fn(&ProcInfo) -> bool) -> Vec<Zombie> {
-        let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
-        procs
-            .iter()
-            .filter(|p| p.kernel_state == Some('Z') && p.pid > 2)
-            .map(|p| Zombie {
-                pid: p.pid,
-                name: p.name.clone(),
-                parent: by_pid
-                    .get(&p.raw_ppid)
-                    .filter(|pp| !locked(pp) && pp.pid > 1)
-                    .map(|pp| (pp.pid, identity::of(pp).label)),
-            })
-            .collect()
-    }
-
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
         procs: &[ProcInfo],
         mem_status: &MemStatus,
-        _mem: &dyn Fn(&ProcInfo) -> u64,
-        locked: &dyn Fn(&ProcInfo) -> bool,
+        policy: &ProtectionPolicy<'_>,
         locale: Locale,
     ) -> Vec<AddonAction> {
         let mut out = Vec::new();
@@ -728,7 +701,7 @@ impl Clean {
             .show(ui, |ui| {
                 self.ui_memory(ui, mem_status, locale);
                 ui.add_space(10.0);
-                self.ui_processes(ui, procs, locked, locale, &mut out);
+                self.ui_processes(ui, procs, policy, locale, &mut out);
                 ui.add_space(10.0);
                 self.ui_disk(ui, locale);
             });
@@ -814,11 +787,11 @@ impl Clean {
         &mut self,
         ui: &mut egui::Ui,
         procs: &[ProcInfo],
-        locked: &dyn Fn(&ProcInfo) -> bool,
+        policy: &ProtectionPolicy<'_>,
         locale: Locale,
         out: &mut Vec<AddonAction>,
     ) {
-        let zombies = Self::zombies(procs, locked);
+        let zombies = process_control::list_zombies(&OsProcessControl, procs, policy);
         let title = format!("Zombies · {}", zombies.len());
         section(ui, &title, |ui| {
             ui.label(RichText::new(locale.text("Apps abertos sem uso ficam em Apps parados, que classifica e fecha em massa. Aqui sobram os zombies: já morreram, e quem resolve é o pai.", "Unused open apps are under Idle apps, which sorts and closes them in bulk. Zombies are already dead: only their parent can clear them.")).color(MUTED));

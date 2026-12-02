@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::categories::Category;
 use crate::identity;
+use crate::process_control::ProtectionPolicy;
 use crate::process_graph::ProcessIndex;
 use crate::procs::ProcInfo;
 
@@ -107,49 +108,7 @@ fn is_terminal(p: &ProcInfo) -> bool {
 /// Encanamento da sessão gráfica: portais, D-Bus, áudio, teclado. É do sistema para quem
 /// lê, mesmo rodando com o usuário.
 fn is_session_plumbing(p: &ProcInfo) -> bool {
-    plumbing_name(&exe_base(p)) || plumbing_name(&p.name_lower)
-}
-
-fn plumbing_name(base: &str) -> bool {
-    base.starts_with("xdg-")
-        || base.starts_with("gvfs")
-        || base.starts_with("at-spi")
-        || base.starts_with("dbus")
-        || base.starts_with("systemd")
-        || base.starts_with("pipewire")
-        || base.starts_with("localsearch")
-        || base.starts_with("tracker")
-        || matches!(
-            base,
-            "wireplumber"
-                | "gnome-keyring-daemon"
-                | "dconf-service"
-                | "fcitx5"
-                | "ibus-daemon"
-                | "uwsm"
-                | "hyprmoncfgd"
-                | "hypridle"
-                | "hyprsunset"
-                | "hyprpolkitagent"
-                | "polkit-gnome-authentication-agent-1"
-                | "mako"
-                | "swayosd-server"
-                | "elephant"
-                | "walker"
-                | "upowerd"
-                | "sddm-helper"
-                | "login"
-                | "sshd"
-                | "(sd-pam)"
-        )
-}
-
-fn exe_base(p: &ProcInfo) -> String {
-    std::path::Path::new(&p.exe_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(str::to_lowercase)
-        .unwrap_or_else(|| p.name_lower.clone())
+    ProtectionPolicy::is_session_plumbing(p)
 }
 
 /// Nome legível quando o `comm` não ajuda: o kernel corta em 15 letras

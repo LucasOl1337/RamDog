@@ -1,6 +1,7 @@
 //! Limpeza fora do Linux: a visão existe, mas explica que ainda não chegou.
 use crate::config::Locale;
 use crate::kit::AddonAction;
+use crate::process_control::ProtectionPolicy;
 use crate::procs::{MemStatus, ProcInfo};
 
 #[derive(Default)]
@@ -15,8 +16,7 @@ impl Clean {
         ui: &mut egui::Ui,
         _procs: &[ProcInfo],
         _mem_status: &MemStatus,
-        _mem: &dyn Fn(&ProcInfo) -> u64,
-        _locked: &dyn Fn(&ProcInfo) -> bool,
+        _policy: &ProtectionPolicy<'_>,
         locale: Locale,
     ) -> Vec<AddonAction> {
         ui.heading(locale.text("RAM e disco", "Memory & disk"));

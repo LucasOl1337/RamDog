@@ -658,11 +658,6 @@ pub fn nudge_parent(ppid: u32) -> KillOutcome {
     signal_pid(ppid, libc::SIGCHLD)
 }
 
-/// Estado do kernel agora (`Z` = zombie), sem esperar a próxima amostra.
-pub fn kernel_state(pid: u32) -> Option<char> {
-    live_state(pid).map(|(state, _)| state)
-}
-
 /// Estado e pai agora, direto do kernel: `(estado, ppid)`. `None` = o PID já sumiu.
 ///
 /// O PPID da amostra pode estar velho: quando o pai morre, o kernel reparenta o zumbi
@@ -697,6 +692,57 @@ pub fn comm_of(pid: u32) -> Option<String> {
         let _ = pid;
         None
     }
+}
+
+/// True iff `pid` still exists and its start time matches `expected_create_time`,
+/// preventing signals from reaching a recycled PID.
+pub fn pid_matches(pid: u32, expected_create_time: i64) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static TIMING: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+        let &(boot_time, clk_tck) = TIMING.get_or_init(|| {
+            (
+                boot_time_secs_in(&ProcFs::system()),
+                sysconf_positive(libc::_SC_CLK_TCK).max(1),
+            )
+        });
+        pid_matches_in(&ProcFs::system(), boot_time, clk_tck, pid, expected_create_time)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut sys = System::new();
+        let spid = Pid::from_u32(pid);
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[spid]),
+            false,
+            ProcessRefreshKind::nothing(),
+        );
+        let Some(p) = sys.process(spid) else {
+            return false;
+        };
+        expected_create_time == 0 || unix_to_filetime(p.start_time()) == expected_create_time
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pid_matches_in(
+    procfs: &ProcFs,
+    boot_time: u64,
+    clk_tck: u64,
+    pid: u32,
+    expected_create_time: i64,
+) -> bool {
+    let Ok(text) = std::fs::read_to_string(procfs.pid_path(pid, "stat")) else {
+        return false;
+    };
+    let Some(stat) = parse_stat(&text) else {
+        return false;
+    };
+    if expected_create_time == 0 {
+        return true;
+    }
+    let unix = boot_time.saturating_add(stat.starttime / clk_tck.max(1));
+    unix_to_filetime(unix) == expected_create_time
 }
 
 fn signal_pid(pid: u32, sig: i32) -> KillOutcome {
@@ -1616,5 +1662,30 @@ mod tests {
         assert_eq!(lm.kernel, 300_000 * 1024);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pid_matches_detects_live_exited_and_recycled_start_time() {
+        let root = std::env::temp_dir().join(format!("ramdog-pidmatch-{}", std::process::id()));
+        let proc_root = root.join("proc");
+        let sys_root = root.join("sys");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(proc_root.join("42")).unwrap();
+        std::fs::write(
+            proc_root.join("42/stat"),
+            "42 (worker) S 1 42 42 0 -1 4194304 0 0 0 0 10 5 0 0 20 0 1 0 500 1000 10 0\n",
+        )
+        .unwrap();
+        let procfs = ProcFs {
+            proc_root,
+            sys_root,
+        };
+        let boot_time = 1_700_000_000;
+        let expected = unix_to_filetime(boot_time + 5);
+        assert!(pid_matches_in(&procfs, boot_time, 100, 42, expected));
+        assert!(!pid_matches_in(&procfs, boot_time, 100, 42, expected + 10_000_000));
+        assert!(!pid_matches_in(&procfs, boot_time, 100, 99, expected));
+        assert!(pid_matches_in(&procfs, boot_time, 100, 42, 0));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -48,6 +48,7 @@ mod linux;
 mod metrics;
 mod modes;
 mod pressure;
+mod process_control;
 mod process_graph;
 mod procs;
 mod sampler;
