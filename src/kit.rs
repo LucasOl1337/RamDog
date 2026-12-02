@@ -229,6 +229,12 @@ pub fn fmt_gb(b: u64, locale: Locale) -> String {
     format!("{} GB", fmt_num(b as f64 / GB as f64, 1, locale))
 }
 
+/// Variable-precision percentage: one decimal below 10%, integer at or above 10%.
+pub fn fmt_pct(p: f32, locale: Locale) -> String {
+    let decimals = if p < 10.0 { 1 } else { 0 };
+    format!("{}%", fmt_num(p as f64, decimals, locale))
+}
+
 pub fn fmt_bps(bps: f64, locale: Locale) -> String {
     let b = bps.max(0.0) as u64;
     if b >= GB {

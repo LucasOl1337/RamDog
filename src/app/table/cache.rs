@@ -1,19 +1,22 @@
-//! Stateful row-cache protocol, independent of pointer coordinates and drawing.
+//! Stateful row-cache protocol, private to `table`.
+//!
+//! Hover protects row order across incoming snapshots while still dropping exited or
+//! filtered-out processes and updating live numbers. Leaving hover applies the deferred
+//! order once.
 
-use super::Row;
 use std::collections::HashSet;
 
+use super::Row;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::app) enum RowCacheAction {
+pub(super) enum RowCacheAction {
     Rebuild,
     ReconcileSnapshot,
     Reuse,
 }
 
-/// Owns both cached rows and the invalidation state. A snapshot may update values
-/// while hover protects order. Leaving hover applies the deferred order once.
 #[derive(Default)]
-pub(in crate::app) struct RowCache {
+pub(super) struct RowCache {
     rows: Option<Vec<Row>>,
     key: u64,
     snapshot_dirty: bool,
@@ -23,39 +26,37 @@ pub(in crate::app) struct RowCache {
 }
 
 impl RowCache {
-    pub(in crate::app) fn snapshot_changed(&mut self) {
+    pub(super) fn snapshot_changed(&mut self) {
         self.snapshot_dirty = true;
     }
 
-    pub(in crate::app) fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self) {
         self.rows_dirty = true;
     }
 
-    pub(in crate::app) fn thaw(&mut self) {
+    pub(super) fn thaw(&mut self) {
         self.order_frozen = false;
     }
 
-    pub(in crate::app) fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.rows = None;
         self.invalidate();
         self.thaw();
     }
 
-    pub(in crate::app) fn shown_count(&self) -> usize {
+    pub(super) fn shown_count(&self) -> usize {
         self.shown_count
     }
 
-    pub(in crate::app) fn order_frozen(&self) -> bool {
+    pub(super) fn order_frozen(&self) -> bool {
         self.order_frozen
     }
 
-    pub(in crate::app) fn action(&self, key: u64, hovering: bool) -> RowCacheAction {
+    pub(super) fn action(&self, key: u64, hovering: bool) -> RowCacheAction {
         if self.rows.is_none() || self.rows_dirty || key != self.key {
             RowCacheAction::Rebuild
         } else if self.snapshot_dirty {
-            // Lista vazia não tem ordem a proteger. Sem isso, abrir o app com o ponteiro já
-            // em cima da tabela congelava a primeira montagem, ainda sem processos, e ela
-            // ficava vazia até o mouse sair.
+            // Empty list has no order to protect; avoid freezing an initial empty table.
             if hovering && self.rows.as_ref().is_some_and(|r| !r.is_empty()) {
                 RowCacheAction::ReconcileSnapshot
             } else {
@@ -68,11 +69,11 @@ impl RowCache {
         }
     }
 
-    pub(in crate::app) fn rows(&self) -> Vec<Row> {
-        self.rows.clone().unwrap_or_default()
+    pub(super) fn rows(&self) -> &[Row] {
+        self.rows.as_deref().unwrap_or(&[])
     }
 
-    pub(in crate::app) fn rebuilt(&mut self, key: u64, rows: Vec<Row>, shown_count: usize) {
+    pub(super) fn rebuilt(&mut self, key: u64, rows: Vec<Row>, shown_count: usize) {
         self.rows = Some(rows);
         self.key = key;
         self.shown_count = shown_count;
@@ -81,20 +82,31 @@ impl RowCache {
         self.order_frozen = false;
     }
 
-    /// Keep positions, remove dead/filtered processes, and reduce groups that have
-    /// lost members. New processes wait until the next rebuild. Group membership
-    /// and totals are refreshed by the caller before supplying this read-only view.
-    pub(in crate::app) fn reconcile<'a>(
+    /// Keep row order, drop dead/filtered processes, and reduce app groups whose
+    /// surviving members dropped to 1 (promoting to a single top-level row without
+    /// duplicating an expanded depth-1 row) or 0.
+    pub(super) fn reconcile<'a>(
         &mut self,
         keep: &HashSet<u32>,
         shown_count: usize,
         group_pids: impl Fn(usize) -> Option<&'a [u32]>,
     ) {
         let rows = self.rows.take().expect("reconcile requires cached rows");
+        let mut collapsed_singles: HashSet<u32> = HashSet::new();
+        for r in &rows {
+            if let Row::AppHeader { gi } = *r {
+                if let Some([pid]) = group_pids(gi) {
+                    collapsed_singles.insert(*pid);
+                }
+            }
+        }
         self.rows = Some(
             rows.into_iter()
                 .flat_map(|r| match r {
                     Row::Proc { pid, .. } if !keep.contains(&pid) => Vec::new(),
+                    Row::Proc { pid, depth: 1, .. } if collapsed_singles.contains(&pid) => {
+                        Vec::new()
+                    }
                     Row::AppHeader { gi } => match group_pids(gi) {
                         Some([pid]) => vec![Row::Proc {
                             pid: *pid,

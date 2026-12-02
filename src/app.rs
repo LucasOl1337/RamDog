@@ -2,8 +2,8 @@
 
 mod table;
 use table::{
-    born_since_rebuild, insert_by_value, ProcessQuery, ResourceFilter, Row, RowCache,
-    RowCacheAction, SortKey, SysRow,
+    metric_available, metric_of, CpuSplit, MemBreakdown, ProcessTable, ResourceFilter, Row,
+    SortKey, SysRow, TableView,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -14,7 +14,7 @@ use egui::{Align, Color32, Layout, Rect, RichText, Stroke, StrokeKind, TextureHa
 use egui_extras::{Column, TableBuilder, TableRow};
 
 use crate::boot::Boot;
-use crate::categories::{classify, is_critical, Category};
+use crate::categories::{is_critical, Category};
 use crate::clean::Clean;
 use crate::config::{Config, Locale, MemMetric, Tool, ViewMode};
 use crate::drains::Drains;
@@ -22,7 +22,7 @@ use crate::heat::Heat;
 use crate::hwtemp::HwTemp;
 use crate::identity;
 use crate::kit::{
-    fmt_age, fmt_bps, fmt_bytes, fmt_bytes_short, fmt_gb, fmt_num, launcher_label,
+    fmt_age, fmt_bps, fmt_bytes, fmt_bytes_short, fmt_gb, fmt_num, fmt_pct, launcher_label,
     open_in_explorer, setup_style, AddonAction, ACCENT, ACCENT_BG, ACCENT_FG, BG, GB, LINE, MB,
     MUTED, PANEL, SURFACE, SURFACE_HI, TEXT, THERM_STAB_BG, THERM_STAB_FG, THERM_WARN_BG,
     THERM_WARN_FG,
@@ -31,7 +31,7 @@ use crate::knowledge;
 use crate::metrics::SysSample;
 use crate::pressure::{self, StealKind};
 use crate::process_graph::{self, ProcessGraph};
-use crate::procs::{self, KernelMem, MemStatus, ProcInfo};
+use crate::procs::{self, ProcInfo};
 use crate::sampler::{self, SamplerHandle};
 use crate::screens::Screens;
 use crate::signature::{self, SigInfo};
@@ -77,263 +77,6 @@ enum Temp {
     Missing(String),
 }
 
-/// Um app na visão Lista: todos os processos do mesmo executável somados numa linha.
-///
-/// É a diferença que fazia o Gerenciador de Tarefas parecer melhor: lá o Chrome com 30
-/// renderizadores é uma linha de 90%, aqui eram 30 linhas de 3% que não chegavam nem
-/// perto do topo da lista ordenada por CPU. O maior consumidor da máquina ficava
-/// invisível por estar picado.
-/// Uma entrada do rodapé "Maiores agora": um app somado ou, sem agrupamento, um PID.
-struct Largest {
-    name: String,
-    cat: Category,
-    bytes: u64,
-    count: usize,
-    /// Quantos membros têm leitura na métrica atual; abaixo de `count` a soma é parcial.
-    measured: usize,
-    /// Maior membro até agora, para escolher nome e cor.
-    top: u64,
-}
-
-struct AppGroup {
-    /// Família conhecida (`app:claude`); demais apps mantêm o caminho do executável.
-    key: String,
-    /// Caminho do exe de um membro, só para o ícone.
-    icon_key: String,
-    name: String,
-    name_lower: String,
-    cat: Category,
-    /// Ordenados pelo critério da tabela; o primeiro é o que o clique seleciona.
-    pids: Vec<u32>,
-    ram: u64,
-    cpu: f32,
-    gpu: f32,
-    gpu_known: bool,
-    vram: u64,
-    vram_known: bool,
-    disk: f64,
-    /// FILETIME do processo mais antigo do grupo — é a idade do app, não a do último
-    /// aba/renderizador que abriu.
-    oldest: i64,
-    has_window: bool,
-    focused: bool,
-    leftover: Option<String>,
-    origin: String,
-}
-
-impl SysRow {
-    fn label(self) -> &'static str {
-        self.label_for(Locale::Portuguese)
-    }
-
-    fn label_for(self, locale: Locale) -> &'static str {
-        match self {
-            SysRow::PagedPool => locale.text("Kernel — pool paginado", "Kernel — paged pool"),
-            SysRow::NonPagedPool => {
-                locale.text("Kernel — pool não-paginado", "Kernel — non-paged pool")
-            }
-            SysRow::RamFiles => locale.text(
-                "Arquivos em RAM (/tmp, /dev/shm)",
-                "Files in RAM (/tmp, /dev/shm)",
-            ),
-            SysRow::ZramSwap => locale.text(
-                "Swap comprimido de processos (zram)",
-                "Compressed process swap (zram)",
-            ),
-            SysRow::LinuxKernel => locale.text(
-                "Kernel (slab, pilhas, tabelas de página)",
-                "Kernel (slab, stacks, page tables)",
-            ),
-            SysRow::SharedAndCache if cfg!(target_os = "linux") => locale.text(
-                "Bibliotecas compartilhadas, cache preso e drivers",
-                "Shared libraries, pinned cache, and drivers",
-            ),
-            SysRow::SharedAndCache => locale.text(
-                "Compartilhado, cache e tabelas",
-                "Shared, cache, and tables",
-            ),
-        }
-    }
-
-    fn tip(self) -> &'static str {
-        self.tip_for(Locale::Portuguese)
-    }
-
-    fn tip_for(self, locale: Locale) -> &'static str {
-        match self {
-            SysRow::PagedPool => locale.text(
-                concat!(
-                    "Memória do kernel e dos drivers que pode ser paginada ao disco.\n\n",
-                    "Não pertence a processo nenhum, por isso nunca aparece no Gerenciador de ",
-                    "Tarefas. Acima de ~2 GB costuma indicar vazamento de driver."
-                ),
-                concat!(
-                    "Kernel and driver memory that can be paged to disk.\n\n",
-                    "It belongs to no process, so it never appears in Task Manager. Above ~2 GB often points to a driver leak."
-                ),
-            ),
-            SysRow::NonPagedPool => locale.text(
-                concat!(
-                    "Memória do kernel que nunca sai da RAM física — filas de I/O, estruturas de ",
-                    "driver, buffers de rede.\n\nSempre residente, sempre invisível na lista de processos."
-                ),
-                concat!(
-                    "Kernel memory that never leaves physical RAM — I/O queues, driver structures, and network buffers.\n\nAlways resident, always invisible in the process list."
-                ),
-            ),
-            SysRow::RamFiles => locale.text(
-                concat!(
-                    "Arquivos guardados em tmpfs. No Omarchy o /tmp é RAM: tudo que agentes, ",
-                    "builds e testes deixam lá ocupa memória até alguém apagar.\n\n",
-                    "Quando a RAM aperta, esses arquivos vão para o zram (swap comprimido na ",
-                    "própria RAM) e continuam custando memória, só que sem aparecer em processo ",
-                    "nenhum. Esta linha soma a parte residente e a parte que está no zram.\n\n",
-                    "Para liberar: apagar os arquivos. Matar processo não devolve nada aqui."
-                ),
-                concat!(
-                    "Files stored in tmpfs. On Omarchy /tmp is RAM: whatever agents, builds and tests leave there uses memory until someone deletes it.\n\n",
-                    "Under pressure these files move to zram (compressed swap inside RAM) and keep costing memory without showing up in any process. This row adds the resident part and the part in zram.\n\n",
-                    "To free it, delete the files. Killing processes returns nothing here."
-                ),
-            ),
-            SysRow::ZramSwap => locale.text(
-                concat!(
-                    "Páginas de processos que o kernel tirou da RAM e comprimiu no zram. ",
-                    "Elas não entram na coluna RAM do processo (que é só o residente), mas o zram ",
-                    "que as guarda ocupa RAM de verdade.\n\n",
-                    "Rateado pelo swap de cada processo; o detalhe por processo está no inspetor."
-                ),
-                concat!(
-                    "Process pages the kernel moved out of RAM and compressed in zram. They are not in the process RAM column (resident only), but the zram holding them uses real RAM.\n\n",
-                    "Split by each process's swap; per-process detail is in the inspector."
-                ),
-            ),
-            SysRow::LinuxKernel => locale.text(
-                concat!(
-                    "Memória do kernel que não volta sozinha: slab não-recuperável, pilhas de ",
-                    "thread, tabelas de página, percpu e vmalloc (inclui parte do driver de GPU).\n\n",
-                    "Não pertence a processo nenhum. Acima de ~3 GB vale desconfiar de vazamento."
-                ),
-                concat!(
-                    "Kernel memory that is not reclaimed on its own: unreclaimable slab, thread stacks, page tables, percpu and vmalloc (includes part of the GPU driver).\n\n",
-                    "It belongs to no process. Above ~3 GB, suspect a leak."
-                ),
-            ),
-            SysRow::SharedAndCache if cfg!(target_os = "linux") => locale.text(
-                concat!(
-                    "O que sobra do \"em uso\" depois de descontar a memória privada dos ",
-                    "processos, os arquivos em RAM, o zram e o kernel.\n\n",
-                    "É sobretudo biblioteca compartilhada residente (contada uma vez só aqui), ",
-                    "cache de arquivo que o kernel não considera liberável e memória de driver.\n\n",
-                    "Calculado por diferença: é um resto, não uma medição direta."
-                ),
-                concat!(
-                    "What remains of \"in use\" after subtracting private process memory, files in RAM, zram and the kernel.\n\n",
-                    "Mostly resident shared libraries (counted once here), file cache the kernel does not consider reclaimable, and driver memory.\n\n",
-                    "Calculated by difference: a remainder, not a direct measurement."
-                ),
-            ),
-            SysRow::SharedAndCache => locale.text(
-                concat!(
-                    "O que sobra do \"em uso\" depois de descontar a memória privada dos processos ",
-                    "e os dois pools do kernel.\n\n",
-                    "É sobretudo memória compartilhada residente (DLLs e seções mapeadas em vários ",
-                    "processos, contadas uma vez só aqui), mais cache de arquivos residente, tabelas ",
-                    "de página e páginas travadas por driver de GPU.\n\n",
-                    "Calculado por diferença — é um resto, não uma medição direta."
-                ),
-                concat!(
-                    "What remains of \"in use\" after subtracting private process memory and the two kernel pools.\n\n",
-                    "Mostly resident shared memory (DLLs and mapped sections counted once here), resident file cache, page tables, and GPU-driver locked pages.\n\n",
-                    "Calculated by difference — it is a remainder, not a direct measurement."
-                ),
-            ),
-        }
-    }
-
-    fn color(self) -> Color32 {
-        match self {
-            SysRow::PagedPool => Color32::from_rgb(216, 130, 88),
-            SysRow::NonPagedPool => Color32::from_rgb(190, 108, 74),
-            SysRow::RamFiles => Color32::from_rgb(214, 170, 72),
-            SysRow::ZramSwap => Color32::from_rgb(170, 120, 210),
-            SysRow::LinuxKernel => Color32::from_rgb(216, 130, 88),
-            SysRow::SharedAndCache => Color32::from_rgb(120, 132, 150),
-        }
-    }
-}
-
-/// Como o "em uso" se reparte entre processos e o que não é processo.
-/// Tudo aqui é calculado sobre memória **privada**, a única base que soma sem contar a
-/// mesma página física duas vezes. Por construção `privado + pools + resto == em uso`.
-#[derive(Clone, Copy, Default)]
-struct MemBreakdown {
-    used: u64,
-    /// Soma do working set privado de todos os processos.
-    private: u64,
-    paged_pool: u64,
-    nonpaged_pool: u64,
-    /// Linux: tmpfs residente + a fatia do zram que guarda esses arquivos.
-    ram_files: u64,
-    /// Linux: fatia do zram que guarda páginas de processos.
-    zram_swap: u64,
-    /// Linux: kernel não-recuperável.
-    linux_kernel: u64,
-    /// Resto: compartilhado residente + cache + tabelas de página + driver locked.
-    shared_and_cache: u64,
-    /// `false` quando `GetPerformanceInfo` falhou — sem separar os pools do resto.
-    kernel_ok: bool,
-}
-
-impl MemBreakdown {
-    /// Parcelas medidas que não são processo, na ordem em que aparecem no medidor.
-    /// O resto (`shared_and_cache`) fica de fora: ele sai por diferença.
-    fn parts(&self) -> Vec<(SysRow, u64)> {
-        if cfg!(target_os = "linux") {
-            vec![
-                (SysRow::RamFiles, self.ram_files),
-                (SysRow::ZramSwap, self.zram_swap),
-                (SysRow::LinuxKernel, self.linux_kernel),
-            ]
-        } else {
-            vec![
-                (SysRow::PagedPool, self.paged_pool),
-                (SysRow::NonPagedPool, self.nonpaged_pool),
-            ]
-        }
-    }
-
-    /// Privado dos processos + parcelas medidas: tudo que não é resto.
-    fn measured(&self) -> u64 {
-        self.parts()
-            .iter()
-            .fold(self.private, |acc, (_, b)| acc.saturating_add(*b))
-    }
-
-    /// Tudo que não é processo, inclusive o resto.
-    fn non_process(&self) -> u64 {
-        self.parts()
-            .iter()
-            .fold(self.shared_and_cache, |acc, (_, b)| acc.saturating_add(*b))
-    }
-}
-
-/// Agregados que dependem da amostra inteira. A UI pode repintar dezenas de vezes por
-/// movimento do mouse; nenhum desses valores precisa ser refeito até chegar outra amostra
-/// (ou mudar a métrica de memória/classificação).
-#[derive(Default)]
-struct UiDerived {
-    breakdown: MemBreakdown,
-    pressure: pressure::Snapshot,
-    thieves: Vec<pressure::Thief>,
-    cpu_split: Option<CpuSplit>,
-    cat_totals: HashMap<Category, (u64, usize)>,
-    private_cat_totals: HashMap<Category, (u64, usize)>,
-    linux_memory_summary: String,
-    linux_memory_available: usize,
-    metric_total: u64,
-}
-
 pub struct App {
     #[cfg(target_os = "linux")]
     gpu_index: usize,
@@ -342,18 +85,7 @@ pub struct App {
     cfg: Config,
     cfg_dirty: bool,
     sampler: SamplerHandle,
-
-    procs: Vec<ProcInfo>,
-    by_pid: HashMap<u32, usize>,
-    children: HashMap<u32, Vec<u32>>,
-    cats: HashMap<u32, Category>,
-    subtree: HashMap<u32, u64>,
-    subtree_count: HashMap<u32, usize>,
-    /// CPU da subárvore (% da máquina). Sem isso a Árvore ordenava por CPU do pai
-    /// e um app com o consumo espalhado nos filhos afundava na lista.
-    subtree_cpu: HashMap<u32, f32>,
-    mem: MemStatus,
-    kernel: KernelMem,
+    table: ProcessTable,
 
     /// Qual serviço roda em cada PID — o que dá nome aos svchost.exe idênticos.
     /// Relido a cada poucos segundos: o SCM é caro demais para o ritmo da amostra.
@@ -370,8 +102,6 @@ pub struct App {
     sig_rx: std::sync::mpsc::Receiver<(String, SigInfo)>,
     last_sample: Option<Instant>,
     sample_ms: f32,
-    /// Núcleos lógicos — só para explicar na interface o que "100%" quer dizer.
-    ncpu: usize,
     sys: SysSample,
     gpu_per_proc: bool,
     hwtemp: HwTemp,
@@ -388,23 +118,11 @@ pub struct App {
     selected_keep: Option<(ProcInfo, Category)>,
     expanded: HashSet<u32>,
     collapsed_cats: HashSet<Category>,
-    /// Grupos da visão Lista, reconstruídos junto com as linhas. `Row::AppHeader` guarda
-    /// só o índice aqui dentro.
-    groups: Vec<AppGroup>,
     /// Apps que o usuário pediu para abrir. O resto fica numa linha só.
     expanded_apps: HashSet<String>,
     status: Option<(Instant, String, bool)>,
     is_admin: bool,
     scroll_to_selected: bool,
-    /// Frame cache owns invalidation, pending snapshots and hover-protected order.
-    row_cache: RowCache,
-    /// PIDs que existiam na última montagem da lista. Com a ordem congelada, quem não está
-    /// aqui nasceu depois e ainda não tem linha: vai para `born_frozen`.
-    pids_at_rebuild: HashSet<u32>,
-    /// Nascidos com a ordem congelada. A linha `Row::CpuGap` mostra o CPU deles.
-    born_frozen: Vec<u32>,
-    derived: UiDerived,
-    derived_dirty: bool,
     table_rect: Option<egui::Rect>,
     drains: Drains,
     boot: Boot,
@@ -458,6 +176,7 @@ impl App {
         let is_admin = procs::is_admin();
         let sampler = sampler::spawn(cc.egui_ctx.clone(), cfg.refresh_ms);
         let (sig_tx, sig_rx) = std::sync::mpsc::channel();
+        let table = ProcessTable::new(machine_cpus(), cfg.mem_metric, cfg.locale);
         Self {
             #[cfg(target_os = "linux")]
             gpu_index: 0,
@@ -468,15 +187,7 @@ impl App {
             cfg,
             cfg_dirty: false,
             sampler,
-            procs: Vec::new(),
-            by_pid: HashMap::new(),
-            children: HashMap::new(),
-            cats: HashMap::new(),
-            subtree: HashMap::new(),
-            subtree_count: HashMap::new(),
-            subtree_cpu: HashMap::new(),
-            mem: MemStatus::default(),
-            kernel: KernelMem::default(),
+            table,
             services: HashMap::new(),
             services_at: None,
             seen_names: HashMap::new(),
@@ -486,7 +197,6 @@ impl App {
             sig_rx,
             last_sample: None,
             sample_ms: 0.0,
-            ncpu: machine_cpus(),
             sys: SysSample::default(),
             gpu_per_proc: true,
             hwtemp: HwTemp::default(),
@@ -500,16 +210,10 @@ impl App {
             selected_keep: None,
             expanded: HashSet::new(),
             collapsed_cats: HashSet::new(),
-            groups: Vec::new(),
             expanded_apps: HashSet::new(),
             status: None,
             is_admin,
             scroll_to_selected: false,
-            row_cache: RowCache::default(),
-            pids_at_rebuild: HashSet::new(),
-            born_frozen: Vec::new(),
-            derived: UiDerived::default(),
-            derived_dirty: true,
             table_rect: None,
             drains: Drains::new(),
             boot: Boot::new(),
@@ -553,9 +257,6 @@ impl App {
             return;
         };
         sampler::upload_icons(ctx, &mut self.icons, snap.new_icons);
-        self.procs = snap.procs;
-        self.mem = snap.mem;
-        self.kernel = snap.kernel;
         self.last_sample = Some(snap.taken);
         self.sample_ms = snap.sample_ms;
         self.sys = snap.sys;
@@ -571,44 +272,50 @@ impl App {
         }
         self.gpu_per_proc = snap.gpu_per_proc;
         self.hwtemp = snap.hwtemp;
+        self.table.ingest(
+            snap.procs,
+            snap.mem,
+            snap.kernel,
+            &self.sys,
+            &self.cfg.overrides,
+            self.cfg.mem_metric,
+            self.cfg.locale,
+        );
         self.push_hist();
-        self.usage.tick(&self.procs);
+        self.usage.tick(self.table.procs());
         self.usage.save_if_due();
         // Nome de cada PID guardado enquanto ele existe: é o que permite dizer
         // "smss.exe (1208), já encerrado" em vez do número solto quando o pai morre.
-        for p in &self.procs {
+        for p in self.table.procs() {
             self.seen_names
                 .entry(p.pid)
                 .or_insert_with(|| p.name.clone());
         }
         self.refresh_services();
-        self.rebuild_indexes();
         let evs = {
             let metric = self.cfg.mem_metric;
             let locked = &self.cfg.locked;
             let me = std::process::id();
-            let cats = &self.cats;
+            let table = &self.table;
             let graph = ProcessGraph::build(
-                &self.procs,
+                table.procs(),
                 &|p| {
                     is_critical(&p.name_lower, p.pid)
                         || locked.contains(&p.name_lower)
                         || p.pid == me
                 },
-                &|pid| cats.get(&pid).copied().unwrap_or(Category::Other),
+                &|pid| table.cat(pid),
             );
             self.sweep
-                .observe(&graph, &|p| Self::metric_of(metric, p));
+                .observe(&graph, &|p| metric_of(metric, p));
             self.heat
                 .observe(&graph, self.cfg.heat_auto_kill, self.cfg.locale)
         };
         self.dispatch_addon_actions(evs);
-        self.row_cache.snapshot_changed();
-        self.derived_dirty = true;
         self.take_select_request();
         if let Some(pid) = self.selected {
-            if let Some(&i) = self.by_pid.get(&pid) {
-                self.selected_keep = Some((self.procs[i].clone(), self.cat(pid)));
+            if let Some(p) = self.table.proc(pid) {
+                self.selected_keep = Some((p.clone(), self.table.cat(pid)));
             }
         }
     }
@@ -638,69 +345,7 @@ impl App {
         self.expanded_apps.insert(key);
         self.selected = Some(pid);
         self.scroll_to_selected = true;
-        self.row_cache.invalidate();
-    }
-
-    fn rebuild_indexes(&mut self) {
-        self.by_pid = self
-            .procs
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.pid, i))
-            .collect();
-        self.children.clear();
-        for p in &self.procs {
-            if p.ppid != 0 {
-                self.children.entry(p.ppid).or_default().push(p.pid);
-            }
-        }
-        let overrides: HashMap<String, Category> = self
-            .cfg
-            .overrides
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        self.cats = classify(&self.procs, &overrides);
-        // soma de subárvore (memo por DFS)
-        self.subtree.clear();
-        self.subtree_count.clear();
-        self.subtree_cpu.clear();
-        let pids: Vec<u32> = self.procs.iter().map(|p| p.pid).collect();
-        for pid in pids {
-            self.subtree_total(pid, 0);
-        }
-    }
-
-    fn subtree_total(&mut self, pid: u32, depth: usize) -> (u64, usize, f32) {
-        if let (Some(&t), Some(&c), Some(&u)) = (
-            self.subtree.get(&pid),
-            self.subtree_count.get(&pid),
-            self.subtree_cpu.get(&pid),
-        ) {
-            return (t, c, u);
-        }
-        let m = self.cfg.mem_metric;
-        let (own, own_cpu) = self
-            .by_pid
-            .get(&pid)
-            .map(|&i| (Self::metric_of(m, &self.procs[i]), self.procs[i].cpu_pct))
-            .unwrap_or((0, 0.0));
-        let mut total = own;
-        let mut count = 1usize;
-        let mut cpu = own_cpu;
-        if depth < 128 {
-            let kids = self.children.get(&pid).cloned().unwrap_or_default();
-            for k in kids {
-                let (t, c, u) = self.subtree_total(k, depth + 1);
-                total += t;
-                count += c;
-                cpu += u;
-            }
-        }
-        self.subtree.insert(pid, total);
-        self.subtree_count.insert(pid, count);
-        self.subtree_cpu.insert(pid, cpu);
-        (total, count, cpu)
+        self.table.invalidate();
     }
 
     fn gpu_pid_available(&self, pid: u32) -> bool {
@@ -716,14 +361,9 @@ impl App {
     }
 
     fn proc(&self, pid: u32) -> Option<&ProcInfo> {
-        self.by_pid.get(&pid).map(|&i| &self.procs[i])
+        self.table.proc(pid)
     }
 
-    /// O número que a coluna RAM mostra, conforme a métrica escolhida.
-    ///
-    /// Até 2026-08 tudo aqui era `private_ws` fixo, herdado do Gerenciador de Tarefas. O
-    /// efeito era a lista somar 9,7 GB numa máquina com 35 GB em uso — metade da RAM dos
-    /// processos estava em páginas compartilhadas que o privado não conta.
     /// Relê o mapa serviço→PID de tempos em tempos. Enumerar o SCM custa alguns
     /// milissegundos; a 1 Hz seria desperdício, já que serviço quase não troca de PID.
     fn refresh_services(&mut self) {
@@ -740,7 +380,7 @@ impl App {
         }
         // Sem esse teto o cache de nomes cresceria para sempre num PC que fica dias ligado.
         if self.seen_names.len() > 8192 {
-            let alive: std::collections::HashSet<u32> = self.procs.iter().map(|p| p.pid).collect();
+            let alive: HashSet<u32> = self.table.procs().iter().map(|p| p.pid).collect();
             self.seen_names.retain(|pid, _| alive.contains(pid));
         }
     }
@@ -784,81 +424,12 @@ impl App {
         }
     }
 
-    fn subtree_memory_available(&self, pid: u32) -> bool {
-        let mut pending = vec![pid];
-        let mut seen = HashSet::new();
-        while let Some(pid) = pending.pop() {
-            if !seen.insert(pid) {
-                continue;
-            }
-            if self
-                .proc(pid)
-                .is_some_and(|p| !metric_available(self.cfg.mem_metric, p))
-            {
-                return false;
-            }
-            if let Some(children) = self.children.get(&pid) {
-                pending.extend(children);
-            }
-        }
-        true
-    }
-
     fn mem_of(&self, p: &ProcInfo) -> u64 {
-        Self::metric_of(self.cfg.mem_metric, p)
-    }
-
-    fn metric_of(m: MemMetric, p: &ProcInfo) -> u64 {
-        table::metric_of(m, p)
-    }
-
-    /// Reparte o "em uso" em parcelas que somam exatamente o total.
-    ///
-    /// Sempre sobre memória **privada**, independentemente da métrica escolhida na coluna:
-    /// o working set conta a mesma página compartilhada em cada processo que a mapeia, então
-    /// somá-lo daria mais que a RAM instalada. O resto sai por diferença.
-    fn calculate_breakdown(&self) -> MemBreakdown {
-        let used = self.mem.used_phys();
-        let private: u64 = self.procs.iter().map(|p| p.private_ws).sum();
-        let (paged, nonpaged) = if self.kernel.ok {
-            (self.kernel.paged_pool, self.kernel.nonpaged_pool)
-        } else {
-            (0, 0)
-        };
-        // Clamp: o pool paginado do GetPerformanceInfo inclui a fração paginada ao disco, e o
-        // privado dos processos é amostrado num instante diferente do MEMORYSTATUSEX. Em
-        // máquina com pouca RAM livre as duas folgas podem estourar o total — preferimos um
-        // resto zerado a um número negativo travestido de dado.
-        let mut b = MemBreakdown {
-            used,
-            private,
-            paged_pool: paged,
-            nonpaged_pool: nonpaged,
-            kernel_ok: self.kernel.ok,
-            ..Default::default()
-        };
-        #[cfg(target_os = "linux")]
-        if self.kernel.ok {
-            let l = &self.kernel.linux;
-            // O zram guarda páginas de processo e páginas de tmpfs misturadas. O swap de
-            // cada processo vem do smaps_rollup; o que sobra do swap em uso é de arquivo.
-            // A RAM que o zram ocupa é repartida na mesma proporção.
-            let proc_swap: u64 = self.procs.iter().map(|p| p.swap).sum();
-            let swap = l.swap_used.max(l.zram_orig).max(1);
-            let zram_procs =
-                (l.zram_used as u128 * proc_swap.min(swap) as u128 / swap as u128) as u64;
-            b.zram_swap = zram_procs;
-            b.ram_files = l
-                .shmem
-                .saturating_add(l.zram_used.saturating_sub(zram_procs));
-            b.linux_kernel = l.kernel;
-        }
-        b.shared_and_cache = used.saturating_sub(b.measured());
-        b
+        self.table.mem_of(p)
     }
 
     fn cat(&self, pid: u32) -> Category {
-        self.cats.get(&pid).copied().unwrap_or(Category::Other)
+        self.table.cat(pid)
     }
 
     fn is_locked(&self, p: &ProcInfo) -> bool {
@@ -867,53 +438,12 @@ impl App {
             || p.pid == std::process::id()
     }
 
-    fn table_query(&self) -> ProcessQuery<'_> {
-        ProcessQuery {
-            procs: &self.procs,
-            by_pid: &self.by_pid,
-            cats: &self.cats,
-            subtree: &self.subtree,
-            subtree_cpu: &self.subtree_cpu,
-            cat_enabled: &self.cat_enabled,
-            metric: self.cfg.mem_metric,
-            resources: ResourceFilter {
-                min_mb: self.cfg.min_mb,
-                min_cpu: self.cfg.min_cpu,
-                min_gpu: self.cfg.min_gpu,
-                min_vram_mb: self.cfg.min_vram_mb,
-            },
-            grouped: self.groups_apps_in_view(),
-        }
-    }
-
     /// Lista e Categorias juntam os processos do mesmo app; a Árvore mostra quem abriu
     /// quem e já põe os renderizadores embaixo do processo principal.
     fn groups_apps_in_view(&self) -> bool {
         self.cfg.group_apps && matches!(self.cfg.view, ViewMode::List | ViewMode::Category)
     }
 
-    fn descendants(&self, pid: u32) -> Vec<u32> {
-        let mut out = Vec::new();
-        let mut stack = vec![pid];
-        let mut guard = 0;
-        while let Some(x) = stack.pop() {
-            guard += 1;
-            if guard > 100_000 {
-                break;
-            }
-            if let Some(kids) = self.children.get(&x) {
-                for &k in kids {
-                    out.push(k);
-                    stack.push(k);
-                }
-            }
-        }
-        out
-    }
-
-    /// Origem "inteligente" para a coluna: primeiro ancestral vivo que não seja host genérico
-    /// (cmd, node, bash...). Se a cadeia morreu, cai na impressão digital do ambiente
-    /// (Claude Code / Codex / Maestri...). Retorna (rótulo, pid clicável, dica, via_ambiente).
     fn origin_label(&self, p: &ProcInfo, locale: Locale) -> (String, Option<u32>, String, bool) {
         let o = process_graph::origin_label(&|pid| self.proc(pid), p, locale);
         (o.label, o.target_pid, o.tip, o.via_env)
@@ -927,107 +457,6 @@ impl App {
             self.cfg.locale,
         );
         (inv.label, inv.tip, inv.target_pid)
-    }
-
-    fn ancestry(&self, pid: u32) -> Vec<u32> {
-        let mut chain = Vec::new();
-        let mut cur = self.proc(pid).map(|p| p.ppid).unwrap_or(0);
-        let mut guard = 0;
-        while cur != 0 && guard < 64 {
-            guard += 1;
-            chain.push(cur);
-            cur = self.proc(cur).map(|p| p.ppid).unwrap_or(0);
-        }
-        chain.reverse();
-        chain
-    }
-
-    fn sort_pids(&self, pids: &mut [u32], tree: bool) {
-        self.table_query()
-            .sort_pids(pids, tree, self.sort, self.sort_desc, |p| {
-                self.steal_rank(p)
-            });
-    }
-
-    fn proc_age_secs(p: &ProcInfo) -> u64 {
-        ((procs::now_filetime() - p.create_time).max(0) / 10_000_000) as u64
-    }
-
-    fn steal_of(&self, p: &ProcInfo) -> Option<StealKind> {
-        let leftover =
-            identity::leftover_reason(&p.cmdline, p.kernel_state, p.has_window).is_some();
-        pressure::steal_kind(
-            leftover,
-            &p.cmdline,
-            p.cpu_pct,
-            self.mem_of(p),
-            self.ncpu as u32,
-            Self::proc_age_secs(p),
-        )
-    }
-
-    fn steal_rank(&self, p: &ProcInfo) -> u8 {
-        self.steal_of(p).map(StealKind::rank).unwrap_or(0)
-    }
-
-    fn group_steal_rank(&self, g: &AppGroup) -> u8 {
-        g.pids
-            .iter()
-            .filter_map(|pid| self.proc(*pid))
-            .map(|p| self.steal_rank(p))
-            .max()
-            .unwrap_or(0)
-    }
-
-    fn calculate_pressure_snap(&self) -> pressure::Snapshot {
-        pressure::Snapshot {
-            load1: self.sys.load1,
-            ncpu: self.ncpu as u32,
-            swap_used: self.mem.swap_used,
-            swap_total: self.mem.swap_total,
-            gpu_pct: self.sys.gpu.as_ref().and_then(|g| g.util_pct),
-            game_open: self
-                .procs
-                .iter()
-                .any(|p| self.cat(p.pid) == Category::Games),
-            #[cfg(target_os = "linux")]
-            zram_used: self.kernel.linux.zram_used,
-            ram_files: self.calculate_breakdown().ram_files,
-            ..Default::default()
-        }
-    }
-
-    fn calculate_thieves(&self, game: bool) -> Vec<pressure::Thief> {
-        let mut out: Vec<pressure::Thief> = self
-            .procs
-            .iter()
-            .filter_map(|p| {
-                let kind = self.steal_of(p)?;
-                let cores = pressure::cores(p.cpu_pct, self.ncpu as u32);
-                if !pressure::notable(kind, cores, game) {
-                    return None;
-                }
-                Some(pressure::Thief {
-                    pid: p.pid,
-                    label: identity::of(p).label,
-                    kind,
-                    cores,
-                })
-            })
-            .collect();
-        out.sort_by(|a, b| {
-            b.kind
-                .rank()
-                .cmp(&a.kind.rank())
-                .then(
-                    b.cores
-                        .partial_cmp(&a.cores)
-                        .unwrap_or(std::cmp::Ordering::Equal),
-                )
-                .then(a.pid.cmp(&b.pid))
-        });
-        out.truncate(5);
-        out
     }
 
     fn cpu_cell(cpu_pct: f32, ncpu: usize, locale: Locale) -> (String, Color32) {
@@ -1081,620 +510,30 @@ impl App {
         ui.label(RichText::new(pct_txt).size(10.5).color(muted_pct));
     }
 
-    /// Linhas de memória que não é de processo, para a soma da lista bater com o topo.
-    ///
-    /// Só aparecem sem busca e sem filtro de categoria — buscar "chrome" não pode devolver
-    /// o pool do kernel. Ordenadas por tamanho, junto do resto.
-    fn system_rows(&self, search: &str) -> Vec<Row> {
-        if !self.cfg.show_kernel_rows
-            || !search.is_empty()
-            || self.cat_enabled.len() != Category::ALL.len()
-        {
-            return Vec::new();
-        }
-        let b = self.breakdown();
-        // Sem os pools medidos (macOS, ou GetPerformanceInfo falhando) o "resto" deixaria de
-        // ser compartilhado+cache e viraria um saco com o kernel inteiro dentro, rotulado
-        // errado. Melhor não mostrar linha nenhuma do que mostrar uma que mente.
-        if !b.kernel_ok {
-            return Vec::new();
-        }
-        let mut out = b.parts();
-        out.push((SysRow::SharedAndCache, b.shared_and_cache));
-        out.retain(|(_, bytes)| *bytes > 0);
-        out.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
-        out.into_iter()
-            .map(|(kind, bytes)| Row::System { kind, bytes })
-            .collect()
-    }
-
-    /// Explicação da linha de sistema. No Linux as linhas de arquivo e de zram dizem
-    /// também *onde* está o peso: as pastas do tmpfs e os processos com mais swap.
-    fn sys_row_tip(&self, kind: SysRow) -> String {
-        let locale = self.cfg.locale;
-        let mut tip = kind.tip_for(locale).to_string();
-        #[cfg(target_os = "linux")]
-        {
-            let l = &self.kernel.linux;
-            match kind {
-                SysRow::RamFiles => {
-                    if !l.tmpfs.is_empty() {
-                        tip.push_str(locale.text("\n\nOcupado por tmpfs:", "\n\nUsed per tmpfs:"));
-                        for (dir, bytes) in l.tmpfs.iter().filter(|(_, b)| *b > 0) {
-                            tip.push_str(&format!("\n{dir}  {}", fmt_bytes_short(*bytes, locale)));
-                        }
-                    }
-                    if !l.tmp_top.is_empty() {
-                        tip.push_str(
-                            locale.text("\n\nPastas que mais pesam:", "\n\nHeaviest folders:"),
-                        );
-                        for (dir, bytes) in &l.tmp_top {
-                            tip.push_str(&format!("\n{}  {dir}", fmt_bytes_short(*bytes, locale)));
-                        }
-                    }
-                }
-                SysRow::ZramSwap => {
-                    if l.zram_orig > 0 {
-                        tip.push_str(&format!(
-                            "\n\n{} {} {} {}.",
-                            locale.text("O zram guarda", "zram holds"),
-                            fmt_bytes_short(l.zram_orig, locale),
-                            locale.text("descomprimidos em", "uncompressed in"),
-                            fmt_bytes_short(l.zram_used, locale)
-                        ));
-                    }
-                    let mut top: Vec<&ProcInfo> =
-                        self.procs.iter().filter(|p| p.swap > 0).collect();
-                    top.sort_by_key(|p| std::cmp::Reverse(p.swap));
-                    if !top.is_empty() {
-                        tip.push_str(locale.text(
-                            "\n\nProcessos com mais swap:",
-                            "\n\nProcesses with the most swap:",
-                        ));
-                        for p in top.into_iter().take(8) {
-                            tip.push_str(&format!(
-                                "\n{}  {} (PID {})",
-                                fmt_bytes_short(p.swap, locale),
-                                identity::of(p).label,
-                                p.pid
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        tip
-    }
-
-    fn build_rows(&mut self) -> Vec<Row> {
-        let search = self.search.trim().to_lowercase();
-        let hits = self.table_query().matching_pids(&self.search);
-        let sys_rows = self.system_rows(&search);
-        match self.cfg.view {
-            // Térmico, Partida e Telas não desenham tabela de processos — o braço só
-            // existe pra exaustividade.
-            ViewMode::List
-            | ViewMode::Drains
-            | ViewMode::Thermal
-            | ViewMode::Boot
-            | ViewMode::Screens
-            | ViewMode::Clean
-            | ViewMode::Sweep
-            | ViewMode::Heat => {
-                // Os addons não desenham esta tabela: linhas de sistema só na Lista.
-                let sys_rows = if self.cfg.view == ViewMode::List {
-                    sys_rows
-                } else {
-                    Vec::new()
-                };
-                if self.cfg.view == ViewMode::List && self.cfg.group_apps {
-                    let rows = self.build_app_rows(hits);
-                    let rows = self.place_cpu_gap(rows, &search);
-                    return self.place_sys_rows(rows, sys_rows, false);
-                }
-                self.groups.clear();
-                let mut pids = hits;
-                self.sort_pids(&mut pids, false);
-                let rows = pids
-                    .into_iter()
-                    .map(|pid| Row::Proc {
-                        pid,
-                        depth: 0,
-                        has_children: false,
-                        expanded: false,
-                        dim: false,
-                    })
-                    .collect();
-                let rows = self.place_cpu_gap(rows, &search);
-                self.place_sys_rows(rows, sys_rows, false)
-            }
-            ViewMode::Category => {
-                let mut groups: HashMap<Category, Vec<u32>> = HashMap::new();
-                for pid in hits {
-                    groups.entry(self.cat(pid)).or_default().push(pid);
-                }
-                let mut cats: Vec<(Category, u64, Vec<u32>)> = groups
-                    .into_iter()
-                    .map(|(c, pids)| {
-                        let total = pids
-                            .iter()
-                            .map(|p| self.proc(*p).map(|x| self.mem_of(x)).unwrap_or(0))
-                            .sum();
-                        (c, total, pids)
-                    })
-                    .collect();
-                cats.sort_by(|a, b| b.1.cmp(&a.1));
-                self.groups.clear();
-                let mut rows = Vec::new();
-                for (cat, total, mut pids) in cats {
-                    let collapsed = self.collapsed_cats.contains(&cat);
-                    rows.push(Row::CatHeader {
-                        cat,
-                        count: pids.len(),
-                        total,
-                        collapsed,
-                    });
-                    if !collapsed && self.cfg.group_apps {
-                        rows.extend(self.push_app_rows(pids));
-                    } else if !collapsed {
-                        self.sort_pids(&mut pids, false);
-                        for pid in pids {
-                            rows.push(Row::Proc {
-                                pid,
-                                depth: 1,
-                                has_children: false,
-                                expanded: false,
-                                dim: false,
-                            });
-                        }
-                    }
-                }
-                rows
-            }
-            ViewMode::Tree => {
-                let filtering = !search.is_empty()
-                    || self.cat_enabled.len() != Category::ALL.len()
-                    || self.cfg.min_mb > 0
-                    || self.cfg.min_cpu > 0.0
-                    || self.cfg.min_gpu > 0.0
-                    || self.cfg.min_vram_mb > 0;
-                let hitset: HashSet<u32> = hits.iter().copied().collect();
-                let mut visible: HashSet<u32> = hitset.clone();
-                let mut auto_expand: HashSet<u32> = HashSet::new();
-                for &h in &hits {
-                    for a in self.ancestry(h) {
-                        visible.insert(a);
-                        auto_expand.insert(a);
-                    }
-                }
-                let mut roots: Vec<u32> = visible
-                    .iter()
-                    .copied()
-                    .filter(|pid| {
-                        let pp = self.proc(*pid).map(|p| p.ppid).unwrap_or(0);
-                        pp == 0 || !visible.contains(&pp)
-                    })
-                    .collect();
-                self.sort_pids(&mut roots, true);
-                let mut rows = Vec::new();
-                let mut stack: Vec<(u32, u8)> = roots.into_iter().rev().map(|p| (p, 0u8)).collect();
-                while let Some((pid, depth)) = stack.pop() {
-                    let mut kids: Vec<u32> = self
-                        .children
-                        .get(&pid)
-                        .map(|k| k.iter().copied().filter(|c| visible.contains(c)).collect())
-                        .unwrap_or_default();
-                    let has_children = !kids.is_empty();
-                    let expanded = has_children
-                        && (self.expanded.contains(&pid)
-                            || (filtering && auto_expand.contains(&pid)));
-                    rows.push(Row::Proc {
-                        pid,
-                        depth,
-                        has_children,
-                        expanded,
-                        dim: filtering && !hitset.contains(&pid),
-                    });
-                    if expanded && depth < 60 {
-                        self.sort_pids(&mut kids, true);
-                        for k in kids.into_iter().rev() {
-                            stack.push((k, depth + 1));
-                        }
-                    }
-                }
-                self.place_sys_rows(rows, sys_rows, true)
-            }
-        }
-    }
-
-    /// As linhas de sistema só têm RAM. Ordenando por RAM elas entram pelo tamanho, no
-    /// meio dos apps; em qualquer outra coluna vão pro fim, para não empurrar quem está
-    /// comendo CPU, GPU ou disco pra baixo.
-    fn place_sys_rows(&self, rows: Vec<Row>, mut sys: Vec<Row>, tree: bool) -> Vec<Row> {
-        if sys.is_empty() {
-            return rows;
-        }
-        let mut rows = rows;
-        if self.sort != SortKey::Ram {
-            rows.extend(sys);
-            return rows;
-        }
-        let bytes = |r: &Row| match *r {
-            Row::System { bytes, .. } => bytes,
-            _ => 0,
-        };
-        // Só linha de topo é fronteira: filho de app aberto ou de árvore fica com o pai.
-        let ram_of = |r: &Row| match *r {
-            Row::Proc { pid, depth: 0, .. } => Some(
-                tree.then(|| self.subtree.get(&pid).copied())
-                    .flatten()
-                    .unwrap_or_else(|| self.proc(pid).map(|p| self.mem_of(p)).unwrap_or(0)),
-            ),
-            Row::AppHeader { gi } => self.groups.get(gi).map(|g| g.ram),
-            _ => None,
-        };
-        let desc = self.sort_desc;
-        sys.sort_by_key(|r| bytes(r));
-        if desc {
-            sys.reverse();
-        }
-        let mut sys = sys.into_iter().peekable();
-        let mut out = Vec::with_capacity(rows.len() + sys.len());
-        for row in rows {
-            if let Some(v) = ram_of(&row) {
-                while let Some(s) = sys.next_if(|s| if desc { bytes(s) > v } else { bytes(s) < v })
-                {
-                    out.push(s);
-                }
-            }
-            out.push(row);
-        }
-        out.extend(sys);
-        out
-    }
-
-    /// Ordenando por CPU na Lista, a coluna tem que somar o medidor do topo. A linha
-    /// `CpuGap` entra pelo valor, no meio dos apps, e fica mesmo quando o buraco é pequeno:
-    /// é nela que aparecem os processos que nascerem enquanto a ordem estiver congelada.
-    fn place_cpu_gap(&self, mut rows: Vec<Row>, search: &str) -> Vec<Row> {
-        if self.cfg.view != ViewMode::List || self.sort != SortKey::Cpu || !search.is_empty() {
-            return rows;
-        }
-        let Some(gap) = self.cpu_gap() else {
-            return rows;
-        };
-        insert_by_value(
-            &mut rows,
-            Row::CpuGap,
-            gap.total(),
-            self.sort_desc,
-            |r| match *r {
-                Row::Proc { pid, depth: 0, .. } => self.proc(pid).map(|p| p.cpu_pct),
-                Row::AppHeader { gi } => self.groups.get(gi).map(|g| g.cpu),
-                _ => None,
-            },
-        );
-        rows
-    }
-
-    /// Conteúdo da linha `CpuGap` agora. `None` sem leitura do medidor do topo.
-    fn cpu_gap(&self) -> Option<CpuGap> {
-        let split = self.cpu_split()?;
-        let parents = by_name(
-            self.procs
-                .iter()
-                .filter(|p| p.cpu_children_pct >= 0.05)
-                .map(|p| (p.name.as_str(), p.cpu_children_pct)),
-        );
-        let born = by_name(
-            self.born_frozen
-                .iter()
-                .filter_map(|pid| self.proc(*pid))
-                .map(|p| (p.name.as_str(), p.cpu_pct)),
-        );
-        Some(CpuGap {
-            split,
-            parents,
-            born,
-        })
-    }
-
-    /// Linhas da visão Lista agrupadas por app.
-    ///
-    /// App de um processo só não ganha cabeçalho: uma linha "▶ Bloco de Notas (1)" que
-    /// abre em uma linha idêntica é ruído. O agrupamento existe para o caso do Chrome
-    /// e das dezenas de Claude/Codex, não para enfeitar o resto da lista.
-    fn build_app_rows(&mut self, hits: Vec<u32>) -> Vec<Row> {
-        self.groups.clear();
-        self.push_app_rows(hits)
-    }
-
-    /// Agrupa `hits` por app e acrescenta os grupos a `self.groups`, sem limpar os que já
-    /// estão lá: a visão Categorias chama uma vez por categoria e os índices das linhas
-    /// continuam valendo para a tabela inteira.
-    fn push_app_rows(&mut self, hits: Vec<u32>) -> Vec<Row> {
-        let mut by_key: HashMap<String, Vec<u32>> = HashMap::new();
-        for pid in hits {
-            let Some(p) = self.proc(pid) else { continue };
-            by_key
-                .entry(identity::of(p).key)
-                .or_default()
-                .push(pid);
-        }
-        let mut groups: Vec<AppGroup> = Vec::with_capacity(by_key.len());
-        for (key, mut pids) in by_key {
-            self.sort_pids(&mut pids, false);
-            let Some(p) = pids.first().and_then(|pid| self.proc(*pid)) else {
-                continue;
-            };
-            let mut best = identity::of(p);
-            for pid in &pids {
-                if let Some(m) = self.proc(*pid) {
-                    let id = identity::of(m);
-                    if identity::richness(&id) > identity::richness(&best) {
-                        best = id;
-                    }
-                }
-            }
-            let name = best.label;
-            let mut g = AppGroup {
-                key,
-                icon_key: p.exe_path.to_lowercase(),
-                name_lower: name.to_lowercase(),
-                name,
-                cat: self.cat(pids[0]),
-                pids,
-                ram: 0,
-                cpu: 0.0,
-                gpu: 0.0,
-                gpu_known: false,
-                vram: 0,
-                vram_known: false,
-                disk: 0.0,
-                oldest: 0,
-                has_window: false,
-                focused: false,
-                leftover: None,
-                origin: best.origin.clone().unwrap_or_default(),
-            };
-            self.fill_group(&mut g);
-            if !self.table_query().passes_resources(
-                g.ram,
-                g.cpu,
-                if g.gpu_known { Some(g.gpu) } else { None },
-                if g.vram_known { Some(g.vram) } else { None },
-            ) {
-                continue;
-            }
-            groups.push(g);
-        }
-
-        let (sort, desc) = (self.sort, self.sort_desc);
-        let mut order: Vec<usize> = (0..groups.len()).collect();
-        order.sort_by(|&a, &b| {
-            let (ga, gb) = (&groups[a], &groups[b]);
-            let ord = match sort {
-                SortKey::Name => ga.name_lower.cmp(&gb.name_lower),
-                SortKey::Ram => ga.ram.cmp(&gb.ram),
-                SortKey::Cpu => ga
-                    .cpu
-                    .partial_cmp(&gb.cpu)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-                SortKey::Gpu => ga
-                    .gpu
-                    .partial_cmp(&gb.gpu)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-                SortKey::Vram => ga.vram.cmp(&gb.vram),
-                SortKey::State => ga
-                    .focused
-                    .cmp(&gb.focused)
-                    .then(ga.has_window.cmp(&gb.has_window)),
-                SortKey::Disk => ga
-                    .disk
-                    .partial_cmp(&gb.disk)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-                SortKey::Cat => ga.cat.cmp(&gb.cat).then(gb.ram.cmp(&ga.ram)),
-                SortKey::Pid => ga.pids.iter().min().cmp(&gb.pids.iter().min()),
-                SortKey::Age => gb.oldest.cmp(&ga.oldest),
-                // "Origem" é uma relação entre processos; no nível do app ela não
-                // significa nada, então cai no nome em vez de inventar uma ordem.
-                SortKey::Parent => ga.name_lower.cmp(&gb.name_lower),
-                SortKey::Steal => self
-                    .group_steal_rank(ga)
-                    .cmp(&self.group_steal_rank(gb))
-                    .then(
-                        ga.cpu
-                            .partial_cmp(&gb.cpu)
-                            .unwrap_or(std::cmp::Ordering::Equal),
-                    ),
-            };
-            let ord = if desc { ord.reverse() } else { ord };
-            ord.then(ga.key.cmp(&gb.key))
-        });
-
-        let base = self.groups.len();
-        self.groups.extend(groups);
-        let mut rows: Vec<Row> = Vec::with_capacity(order.len() + 8);
-        for gi in order.into_iter().map(|i| base + i) {
-            let g = &self.groups[gi];
-            if g.pids.len() < 2 {
-                rows.push(Row::Proc {
-                    pid: g.pids[0],
-                    depth: 0,
-                    has_children: false,
-                    expanded: false,
-                    dim: false,
-                });
-                continue;
-            }
-            rows.push(Row::AppHeader { gi });
-            let searching = !self.search.trim().is_empty();
-            if searching || self.expanded_apps.contains(&g.key) {
-                for &pid in &g.pids {
-                    rows.push(Row::Proc {
-                        pid,
-                        depth: 1,
-                        has_children: false,
-                        expanded: false,
-                        dim: false,
-                    });
-                }
-            }
-        }
-        rows
-    }
-
-    /// Refaz as somas de um grupo a partir do estado atual dos processos.
-    fn fill_group(&self, g: &mut AppGroup) {
-        let (mut ram, mut cpu, mut disk, mut oldest) = (0u64, 0.0f32, 0.0f64, 0i64);
-        let mut gpu_max = 0.0f32;
-        let mut gpu_known = false;
-        let mut vram = 0u64;
-        let mut vram_known = false;
-        let mut has_window = false;
-        let mut focused = false;
-        let mut leftover = None;
-        let mut origin = g.origin.clone();
-        let mut best = None::<identity::Identity>;
-        for &pid in &g.pids {
-            let Some(p) = self.proc(pid) else { continue };
-            ram += self.mem_of(p);
-            cpu += p.cpu_pct;
-            disk += p.disk_bps;
-            if let Some(load) = p.gpu_load {
-                gpu_known = true;
-                if load > gpu_max {
-                    gpu_max = load;
-                }
-            }
-            if let Some(v) = p.gpu_vram {
-                vram_known = true;
-                vram += v;
-            }
-            has_window |= p.has_window;
-            focused |= p.focused;
-            if oldest == 0 || p.create_time < oldest {
-                oldest = p.create_time;
-            }
-            let id = identity::of(p);
-            if best.as_ref().map(|b| identity::richness(b)).unwrap_or(0) < identity::richness(&id) {
-                if origin.is_empty() {
-                    origin = id.origin.clone().unwrap_or_default();
-                }
-                best = Some(id);
-            }
-            if leftover.is_none() {
-                leftover = identity::leftover_reason_for(
-                    &p.cmdline,
-                    p.kernel_state,
-                    p.has_window,
-                    self.cfg.locale,
-                )
-                .map(|s| s.to_string());
-            }
-        }
-        g.ram = ram;
-        g.cpu = cpu;
-        g.gpu = gpu_max;
-        g.gpu_known = gpu_known;
-        g.vram = vram;
-        g.vram_known = vram_known;
-        g.disk = disk;
-        g.oldest = oldest;
-        g.has_window = has_window;
-        g.focused = focused;
-        g.leftover = leftover;
-        g.origin = origin;
-        if let Some(id) = best {
-            g.name = id.label;
-            g.name_lower = g.name.to_lowercase();
-        }
-    }
-
-    /// Atualiza as somas dos grupos sem mexer na ordem quando chega uma amostra enquanto
-    /// o mouse está sobre a tabela. Congelar a ordem é proposital; congelar os números
-    /// junto não seria.
-    fn refresh_groups(&mut self) {
-        if self.groups.is_empty() {
-            return;
-        }
-        let mut gs = std::mem::take(&mut self.groups);
-        for g in gs.iter_mut() {
-            g.pids.retain(|pid| self.proc(*pid).is_some());
-            self.fill_group(g);
-        }
-        self.groups = gs;
-    }
-
-    /// Chave do estado que define a ordenação; se mudar, a ordem é recalculada mesmo congelada.
-    fn rows_key(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.cfg.view as u8).hash(&mut h);
-        (self.sort as u8).hash(&mut h);
-        self.sort_desc.hash(&mut h);
-        self.search.trim().to_lowercase().hash(&mut h);
-        self.cfg.min_mb.hash(&mut h);
-        ((self.cfg.min_cpu * 100.0) as u32).hash(&mut h);
-        ((self.cfg.min_gpu * 100.0) as u32).hash(&mut h);
-        self.cfg.min_vram_mb.hash(&mut h);
-        let mut cats: Vec<u8> = self.cat_enabled.iter().map(|c| *c as u8).collect();
-        cats.sort_unstable();
-        cats.hash(&mut h);
-        let mut ex: Vec<u32> = self.expanded.iter().copied().collect();
-        ex.sort_unstable();
-        ex.hash(&mut h);
-        let mut cc: Vec<u8> = self.collapsed_cats.iter().map(|c| *c as u8).collect();
-        cc.sort_unstable();
-        cc.hash(&mut h);
-        self.cfg.group_apps.hash(&mut h);
-        let mut ca: Vec<&String> = self.expanded_apps.iter().collect();
-        ca.sort_unstable();
-        ca.hash(&mut h);
-        h.finish()
-    }
-
-    fn rows_for_frame(&mut self, ctx: &egui::Context) -> Vec<Row> {
+    fn rows_for_frame(&mut self, ctx: &egui::Context, now_ft: i64) -> Vec<Row> {
         let hovering = match (self.table_rect, ctx.pointer_latest_pos()) {
             (Some(r), Some(p)) => r.contains(p) && ctx.input(|i| i.pointer.has_pointer()),
             _ => false,
         };
-        let key = self.rows_key();
-        match self.row_cache.action(key, hovering) {
-            RowCacheAction::Reuse => self.row_cache.rows(),
-            RowCacheAction::ReconcileSnapshot => {
-                // Keep existing order, but update membership and values once per snapshot.
-                let mut keep: HashSet<u32> = self
-                    .table_query()
-                    .matching_pids(&self.search)
-                    .into_iter()
-                    .collect();
-                let shown_count = keep.len();
-                if self.cfg.view == ViewMode::Tree {
-                    let hits: Vec<u32> = keep.iter().copied().collect();
-                    for h in hits {
-                        for a in self.ancestry(h) {
-                            keep.insert(a);
-                        }
-                    }
-                }
-                self.born_frozen = born_since_rebuild(&keep, &self.pids_at_rebuild);
-                self.refresh_groups();
-                self.row_cache.reconcile(&keep, shown_count, |gi| {
-                    self.groups.get(gi).map(|g| g.pids.as_slice())
-                });
-                self.row_cache.rows()
-            }
-            RowCacheAction::Rebuild => {
-                let rows = self.build_rows();
-                self.pids_at_rebuild = self.procs.iter().map(|p| p.pid).collect();
-                self.born_frozen.clear();
-                let shown_count = self.table_query().count_matches(&self.search);
-                self.row_cache.rebuilt(key, rows.clone(), shown_count);
-                rows
-            }
-        }
+        let view = TableView {
+            view: self.cfg.view,
+            sort: self.sort,
+            sort_desc: self.sort_desc,
+            search: &self.search,
+            cat_enabled: &self.cat_enabled,
+            expanded: &self.expanded,
+            collapsed_cats: &self.collapsed_cats,
+            expanded_apps: &self.expanded_apps,
+            group_apps: self.cfg.group_apps,
+            show_kernel_rows: self.cfg.show_kernel_rows,
+            resources: ResourceFilter {
+                min_mb: self.cfg.min_mb,
+                min_cpu: self.cfg.min_cpu,
+                min_gpu: self.cfg.min_gpu,
+                min_vram_mb: self.cfg.min_vram_mb,
+            },
+        };
+        self.table.rows_for_frame(hovering, &view, now_ft).to_vec()
     }
 
     // ---------- ações ----------
@@ -1742,7 +581,7 @@ impl App {
             self.mem_of(&p),
         ));
         if tree {
-            for d in self.descendants(pid) {
+            for d in self.table.descendants(pid) {
                 if let Some(c) = self.proc(d) {
                     if self.is_locked(c) {
                         skipped_locked += 1;
@@ -1926,7 +765,7 @@ impl App {
     /// processo protegido (lock) não entra na lista e nem impede o resto — mas se *todos*
     /// forem protegidos a ação vira um aviso, não um kill silenciosamente vazio.
     fn request_kill_app(&mut self, gi: usize) {
-        let Some(g) = self.groups.get(gi) else { return };
+        let Some(g) = self.table.group(gi) else { return };
         let (name, count) = (g.name.clone(), g.pids.len());
         let mut pids = Vec::new();
         let mut skipped = 0;
@@ -2169,7 +1008,7 @@ impl App {
 
     fn after_kill(&mut self) {
         self.sampler.force.store(true, Ordering::Relaxed);
-        self.row_cache.clear();
+        self.table.clear_cache();
     }
 
     fn toggle_lock(&mut self, name_lower: &str) {
@@ -2191,9 +1030,7 @@ impl App {
             }
         }
         self.cfg_dirty = true;
-        self.rebuild_indexes();
-        self.derived_dirty = true;
-        self.row_cache.invalidate();
+        self.table.reclassify(&self.cfg.overrides);
     }
 
     fn toast(&mut self, msg: String, err: bool) {
@@ -2251,20 +1088,7 @@ impl App {
     /// Totais por categoria na métrica escolhida — alimenta os chips de filtro, que precisam
     /// bater com o que a coluna RAM mostra em cada linha.
     fn cat_totals(&self) -> HashMap<Category, (u64, usize)> {
-        self.derived.cat_totals.clone()
-    }
-
-    /// Totais por categoria numa métrica específica. O medidor do topo pede sempre
-    /// `Private`, porque lá as faixas precisam caber dentro do "em uso" — com working set a
-    /// soma das categorias passa da largura da barra.
-    fn calculate_cat_totals(&self, m: MemMetric) -> HashMap<Category, (u64, usize)> {
-        let mut totals: HashMap<Category, (u64, usize)> = HashMap::new();
-        for p in &self.procs {
-            let e = totals.entry(self.cat(p.pid)).or_default();
-            e.0 += Self::metric_of(m, p);
-            e.1 += 1;
-        }
-        totals
+        self.table.derived().cat_totals.clone()
     }
 
     /// Medidor empilhado: mostra *para onde* foi a RAM, não só quanto sobrou.
@@ -2279,10 +1103,11 @@ impl App {
     /// uma vez por processo que a mapeia.
     fn ram_gauge(&self, ui: &mut egui::Ui, width: f32) {
         let locale = self.cfg.locale;
+        let mem = self.table.mem();
         #[cfg(target_os = "linux")]
         if cfg!(target_os = "linux") {
-            let used = self.mem.used_phys();
-            let total = self.mem.total_phys.max(1);
+            let used = mem.used_phys();
+            let total = mem.total_phys.max(1);
             let mut tip = format!(
                 "{} {} {} (MemTotal − MemAvailable).\n{}",
                 fmt_gb(used, locale),
@@ -2290,7 +1115,7 @@ impl App {
                 fmt_gb(total, locale),
                 self.linux_memory_summary()
             );
-            if let Some((committed, limit)) = self.mem.linux_commit {
+            if let Some((committed, limit)) = mem.linux_commit {
                 if locale == Locale::Portuguese {
                     tip.push_str(&format!("\nCommit global: {} / {} (Committed_AS / CommitLimit). Pode exceder o limite conforme a política de overcommit.", fmt_gb(committed, locale), fmt_gb(limit, locale)));
                 } else {
@@ -2306,8 +1131,8 @@ impl App {
             return;
         }
         let b = self.breakdown();
-        let total = self.mem.total_phys.max(1);
-        let cats = &self.derived.private_cat_totals;
+        let total = mem.total_phys.max(1);
+        let cats = &self.table.derived().private_cat_totals;
         let (rect, resp) =
             ui.allocate_exact_size(Vec2::new(width, TOP_BAR_H), egui::Sense::hover());
         let p = ui.painter();
@@ -2348,16 +1173,16 @@ impl App {
                 "{} em uso de {}\ncompromisso {} / {} (RAM + arquivo de paginação)\n",
                 fmt_gb(b.used, locale),
                 fmt_gb(total, locale),
-                fmt_gb(self.mem.used_commit(), locale),
-                fmt_gb(self.mem.total_commit, locale)
+                fmt_gb(mem.used_commit(), locale),
+                fmt_gb(mem.total_commit, locale)
             )
         } else {
             format!(
                 "{} used of {}\ncommit {} / {} (RAM + paging file)\n",
                 fmt_gb(b.used, locale),
                 fmt_gb(total, locale),
-                fmt_gb(self.mem.used_commit(), locale),
-                fmt_gb(self.mem.total_commit, locale)
+                fmt_gb(mem.used_commit(), locale),
+                fmt_gb(mem.total_commit, locale)
             )
         };
         for (c, t) in &segs {
@@ -2420,14 +1245,6 @@ impl App {
         } else {
             Color32::from_rgb(92, 178, 122)
         }
-    }
-
-    /// Percentual com resolução variável: abaixo de 10% mostra uma casa decimal, porque um
-    /// medidor que só sabe dizer "0%" quando a carga real oscila em 0,3–2% parece travado —
-    /// mesmo funcionando certo. Acima de 10% a casa decimal só seria ruído.
-    fn fmt_pct(p: f32, locale: Locale) -> String {
-        let decimals = if p < 10.0 { 1 } else { 0 };
-        format!("{}%", fmt_num(p as f64, decimals, locale))
     }
 
     fn meter_bar(
@@ -2548,9 +1365,10 @@ impl App {
                         Self::meter_bar(ui, w, cpu_pct, locale.text("Uso de CPU", "CPU usage"));
                     },
                 );
-                let used = self.mem.used_phys();
-                let total = self.mem.total_phys.max(1);
-                let sub = if self.mem.swap_used >= GB {
+                let mem = self.table.mem();
+                let used = mem.used_phys();
+                let total = mem.total_phys.max(1);
+                let sub = if mem.swap_used >= GB {
                     format!(
                         "{} / {} +swap",
                         fmt_gb(used, locale),
@@ -2946,7 +1764,7 @@ impl App {
                 match pct {
                     Some(p) => {
                         ui.label(
-                            RichText::new(Self::fmt_pct(p, locale))
+                            RichText::new(fmt_pct(p, locale))
                                 .monospace()
                                 .size(19.0)
                                 .strong()
@@ -3033,11 +1851,8 @@ impl App {
     fn ui_addon_body(&mut self, ui: &mut egui::Ui, v: ViewMode) {
         let actions = match v {
             ViewMode::Drains => {
-                let is_admin = self.is_admin;
-                let procs = std::mem::take(&mut self.procs);
-                let evs = self.drains.ui(ui, &procs, is_admin, self.cfg.locale);
-                self.procs = procs;
-                evs
+                self.drains
+                    .ui(ui, self.table.procs(), self.is_admin, self.cfg.locale)
             }
             ViewMode::Boot => {
                 // A fileira de filtros some enquanto um addon está na tela, então o Partida
@@ -3059,21 +1874,16 @@ impl App {
                     });
                     ui.add_space(4.0);
                 }
-                let is_admin = self.is_admin;
-                let search = self.search.clone();
-                let procs = std::mem::take(&mut self.procs);
-                let evs = self
-                    .boot
-                    .ui(ui, &procs, &search, is_admin, &mut self.cfg, &self.usage);
-                self.procs = procs;
-                evs
+                self.boot.ui(
+                    ui,
+                    self.table.procs(),
+                    &self.search,
+                    self.is_admin,
+                    &mut self.cfg,
+                    &self.usage,
+                )
             }
-            ViewMode::Screens => {
-                let procs = std::mem::take(&mut self.procs);
-                let evs = self.screens.ui(ui, &procs, &mut self.cfg);
-                self.procs = procs;
-                evs
-            }
+            ViewMode::Screens => self.screens.ui(ui, self.table.procs(), &mut self.cfg),
             ViewMode::Thermal => {
                 self.ui_thermal(ui, self.cfg.locale);
                 Vec::new()
@@ -3084,19 +1894,20 @@ impl App {
                 let metric = self.cfg.mem_metric;
                 let locked = self.cfg.locked.clone();
                 let me = std::process::id();
-                let mem = move |p: &ProcInfo| Self::metric_of(metric, p);
+                let mem = move |p: &ProcInfo| metric_of(metric, p);
                 let is_locked = move |p: &ProcInfo| {
                     is_critical(&p.name_lower, p.pid)
                         || locked.contains(&p.name_lower)
                         || p.pid == me
                 };
-                let mem_status = self.mem;
-                let procs = std::mem::take(&mut self.procs);
-                let evs = self
-                    .clean
-                    .ui(ui, &procs, &mem_status, &mem, &is_locked, self.cfg.locale);
-                self.procs = procs;
-                evs
+                self.clean.ui(
+                    ui,
+                    self.table.procs(),
+                    self.table.mem(),
+                    &mem,
+                    &is_locked,
+                    self.cfg.locale,
+                )
             }
             ViewMode::Sweep => self.sweep.ui(ui, self.cfg.locale),
             ViewMode::Heat => {
@@ -3203,9 +2014,10 @@ impl App {
 
     fn ui_table(&mut self, ui: &mut egui::Ui) {
         self.table_rect = Some(ui.max_rect());
-        let rows = self.rows_for_frame(&ui.ctx().clone());
-        let n = rows.len();
         let now_ft = procs::now_filetime();
+        let rows = self.rows_for_frame(&ui.ctx().clone(), now_ft);
+        let n = rows.len();
+        let ncpu = self.table.ncpu();
         let tree = self.cfg.view == ViewMode::Tree;
         // Com grupos, toda linha de processo cede a mesma goteira que a seta do cabeçalho
         // ocupa. Sem isso o filho fica desenhado à esquerda do nome do app e a hierarquia
@@ -3230,15 +2042,12 @@ impl App {
             .filter_map(|r| match r {
                 Row::Proc { pid, .. } => {
                     if tree {
-                        self.subtree
-                            .get(pid)
-                            .copied()
-                            .or_else(|| self.proc(*pid).map(|p| self.mem_of(p)))
+                        Some(self.table.subtree_mem(*pid))
                     } else {
                         self.proc(*pid).map(|p| self.mem_of(p))
                     }
                 }
-                Row::AppHeader { gi } => self.groups.get(*gi).map(|g| g.ram),
+                Row::AppHeader { gi } => self.table.group(*gi).map(|g| g.ram),
                 _ => None,
             })
             .max()
@@ -3248,7 +2057,7 @@ impl App {
         let cpu_gap = rows
             .iter()
             .any(|r| matches!(r, Row::CpuGap))
-            .then(|| self.cpu_gap())
+            .then(|| self.table.cpu_gap())
             .flatten();
         // Divisórias de coluna quase invisíveis: com listras zebradas, linha vertical em
         // toda coluna é tinta dobrada.
@@ -3259,7 +2068,7 @@ impl App {
             .iter()
             .filter_map(|r| match r {
                 Row::Proc { pid, .. } => self.proc(*pid).map(|p| p.gpu_pct),
-                Row::AppHeader { gi } => self.groups.get(*gi).map(|g| g.gpu),
+                Row::AppHeader { gi } => self.table.group(*gi).map(|g| g.gpu),
                 _ => None,
             })
             .fold(1.0_f32, f32::max);
@@ -3267,7 +2076,7 @@ impl App {
             .iter()
             .filter_map(|r| match r {
                 Row::Proc { pid, .. } => self.proc(*pid).map(|p| p.disk_bps),
-                Row::AppHeader { gi } => self.groups.get(*gi).map(|g| g.disk),
+                Row::AppHeader { gi } => self.table.group(*gi).map(|g| g.disk),
                 _ => None,
             })
             .fold(1.0_f64, f64::max);
@@ -3403,7 +2212,8 @@ impl App {
                                 ui.label(RichText::new(self.cfg.locale.text("não pode ser encerrado", "cannot be terminated")).weak().small());
                             });
                             row.col(|_ui| {});
-                            row.response().on_hover_text(self.sys_row_tip(kind));
+                            row.response()
+                                .on_hover_text(self.table.sys_row_tip(kind, self.cfg.locale));
                         }
                         Row::CpuGap => {
                             let Some(gap) = &cpu_gap else {
@@ -3430,7 +2240,7 @@ impl App {
                             });
                             row.col(|_ui| {});
                             row.col(|ui| {
-                                let (txt, c) = Self::cpu_cell(total, self.ncpu, self.cfg.locale);
+                                let (txt, c) = Self::cpu_cell(total, ncpu, self.cfg.locale);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(num(txt).color(c).strong());
                                 });
@@ -3484,7 +2294,7 @@ impl App {
                         }
                         Row::AppHeader { gi } => {
                             let gi = *gi;
-                            let Some(g) = self.groups.get(gi) else {
+                            let Some(g) = self.table.group(gi) else {
                                 for _ in 0..9 {
                                     row.col(|_ui| {});
                                 }
@@ -3493,10 +2303,9 @@ impl App {
                             let (key, icon_key, name, cat) = (g.key.clone(), g.icon_key.clone(), g.name.clone(), g.cat);
                             let (ram, cpu, gpu, gpu_known, vram, vram_known, disk, oldest) =
                                 (g.ram, g.cpu, g.gpu, g.gpu_known, g.vram, g.vram_known, g.disk, g.oldest);
-                            let (has_window, focused, leftover, origin) =
-                                (g.has_window, g.focused, g.leftover.clone(), g.origin.clone());
-                            let ram_complete = g.pids.iter().filter_map(|pid| self.proc(*pid)).all(|p| metric_available(self.cfg.mem_metric, p));
-                            let ram_label = aggregate_memory_text(ram, ram_complete, self.cfg.locale);
+                            let (has_window, focused, leftover, origin, steal) =
+                                (g.has_window, g.focused, g.leftover.clone(), g.origin.clone(), g.steal);
+                            let ram_label = aggregate_memory_text(ram, g.ram_complete, self.cfg.locale);
                             let count = g.pids.len();
                             let collapsed = !self.expanded_apps.contains(&key) && self.search.trim().is_empty();
                             row.col(|ui| {
@@ -3511,11 +2320,6 @@ impl App {
                                 let tex = self.icons.get(&icon_key).and_then(|t| t.as_ref());
                                 avatar(ui, tex, cat, &name);
                                 ui.add_space(2.0);
-                                let steal = g
-                                    .pids
-                                    .iter()
-                                    .filter_map(|pid| self.proc(*pid).and_then(|p| self.steal_of(p)))
-                                    .max_by_key(|k| k.rank());
                                 let chip_info = if leftover.is_some() {
                                     Some((self.cfg.locale.text("sobra", "leftover"), Color32::from_rgb(230, 170, 90)))
                                 } else if let Some(kind) = steal {
@@ -3561,15 +2365,15 @@ impl App {
                                 });
                             });
                             row.col(|ui| {
-                                let (txt, c) = Self::cpu_cell(cpu, self.ncpu, self.cfg.locale);
+                                let (txt, c) = Self::cpu_cell(cpu, ncpu, self.cfg.locale);
                                 let tip = if self.cfg.locale == Locale::Portuguese {
-                                    format!("{cpu:.1}% da máquina ({} núcleos) = {:.1} núcleos equivalentes.\n\n100% = a máquina inteira. Processo que come 1 núcleo aparece como {:.1}% — por isso some na lista por RAM.", self.ncpu, pressure::cores(cpu, self.ncpu as u32), 100.0 / self.ncpu.max(1) as f32)
+                                    format!("{cpu:.1}% da máquina ({ncpu} núcleos) = {:.1} núcleos equivalentes.\n\n100% = a máquina inteira. Processo que come 1 núcleo aparece como {:.1}% — por isso some na lista por RAM.", pressure::cores(cpu, ncpu as u32), 100.0 / ncpu.max(1) as f32)
                                 } else {
-                                    format!("{cpu:.1}% of the machine ({} threads) = {:.1} equivalent cores.\n\n100% = the whole machine. A process using one core appears as {:.1}% — which is why it can disappear in a memory-sorted list.", self.ncpu, pressure::cores(cpu, self.ncpu as u32), 100.0 / self.ncpu.max(1) as f32)
+                                    format!("{cpu:.1}% of the machine ({ncpu} threads) = {:.1} equivalent cores.\n\n100% = the whole machine. A process using one core appears as {:.1}% — which is why it can disappear in a memory-sorted list.", pressure::cores(cpu, ncpu as u32), 100.0 / ncpu.max(1) as f32)
                                 };
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if disputa_on {
-                                        ui.scope(|ui| Self::cpu_cell_disputa(ui, cpu, self.ncpu, MUTED, self.cfg.locale)).response.on_hover_text(tip);
+                                        ui.scope(|ui| Self::cpu_cell_disputa(ui, cpu, ncpu, MUTED, self.cfg.locale)).response.on_hover_text(tip);
                                     } else {
                                         ui.label(num(txt).color(c).strong()).on_hover_text(tip);
                                     }
@@ -3686,7 +2490,7 @@ impl App {
                                 avatar(ui, tex, cat, &task.label);
                                 ui.add_space(2.0);
                                 let leftover = identity::leftover_reason_for(&p.cmdline, p.kernel_state, p.has_window, self.cfg.locale);
-                                let steal = self.steal_of(&p);
+                                let steal = self.table.steal_of(&p, now_ft);
                                 let chip_info = if p.kernel_state == Some('Z') {
                                     Some((self.cfg.locale.text("zombie", "zombie"), Color32::from_rgb(230, 120, 120)))
                                 } else if leftover.is_some() {
@@ -3706,7 +2510,7 @@ impl App {
                                 let overridden = self.cfg.overrides.contains_key(&p.name_lower);
                                 let mut sub = format!("PID {}", p.pid);
                                 if tree && has_children && !expanded {
-                                    let c = self.subtree_count.get(&pid).copied().unwrap_or(1) - 1;
+                                    let c = self.table.subtree_count(pid) - 1;
                                     sub.push_str(&format!(" · +{c} {}", self.cfg.locale.text("filhos", "children")));
                                 }
                                 sub.push_str(" · ");
@@ -3759,11 +2563,8 @@ impl App {
                             });
                             // RAM
                             row.col(|ui| {
-                                let (shown, own) = if tree {
-                                    (self.subtree.get(&pid).copied().unwrap_or(self.mem_of(&p)), self.mem_of(&p))
-                                } else {
-                                    (self.mem_of(&p), self.mem_of(&p))
-                                };
+                                let own = self.mem_of(&p);
+                                let shown = if tree { self.table.subtree_mem(pid) } else { own };
                                 // Barra de magnitude no pé da célula: 419 linhas de texto viram
                                 // uma forma — dá pra ver a distribuição sem ler valor por valor.
                                 // Escala raiz quadrada: a distribuição de RAM tem cauda longa
@@ -3774,7 +2575,7 @@ impl App {
                                 let label = if !metric_available(self.cfg.mem_metric, &p) && !(tree && has_children) {
                                     "—".to_string()
                                 } else if tree && has_children {
-                                    aggregate_memory_text(shown, self.subtree_memory_available(pid), self.cfg.locale)
+                                    aggregate_memory_text(shown, self.table.subtree_memory_available(pid), self.cfg.locale)
                                 } else { fmt_bytes(shown, self.cfg.locale) };
                                 let mut t = num(label).color(ram_color(shown, text_color));
                                 if tree && has_children {
@@ -3784,7 +2585,7 @@ impl App {
                                     ui.add_space(2.0);
                                     let r = ui.label(t);
                                     if tree && has_children && shown != own {
-                                        let n = self.subtree_count.get(&pid).copied().unwrap_or(1) - 1;
+                                        let n = self.table.subtree_count(pid) - 1;
                                         let tip = if self.cfg.locale == Locale::Portuguese {
                                             format!("Deste processo: {}\nCom os {} filhos: {}\n\nA coluna soma a subárvore inteira — o número grande costuma ser dos filhos, não deste processo.", fmt_bytes(own, self.cfg.locale), n, fmt_bytes(shown, self.cfg.locale))
                                         } else {
@@ -3798,15 +2599,15 @@ impl App {
                             // mostra o que o app inteiro come, não só o processo raiz.
                             row.col(|ui| {
                                 let cpu_shown = if tree {
-                                    self.subtree_cpu.get(&pid).copied().unwrap_or(p.cpu_pct)
+                                    self.table.subtree_cpu(pid)
                                 } else {
                                     p.cpu_pct
                                 };
-                                let (txt, c) = Self::cpu_cell(cpu_shown, self.ncpu, self.cfg.locale);
+                                let (txt, c) = Self::cpu_cell(cpu_shown, ncpu, self.cfg.locale);
                                 let c = if c == Color32::from_rgb(200, 200, 200) { text_color } else { c };
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let r = if disputa_on {
-                                        ui.scope(|ui| Self::cpu_cell_disputa(ui, cpu_shown, self.ncpu, MUTED, self.cfg.locale)).response
+                                        ui.scope(|ui| Self::cpu_cell_disputa(ui, cpu_shown, ncpu, MUTED, self.cfg.locale)).response
                                     } else {
                                         ui.label(num(txt).color(c))
                                     };
@@ -3829,14 +2630,14 @@ impl App {
                                     if cpu_shown >= 0.05 || p.cpu_raw_pct >= 0.05 || p.cpu_children_pct >= 0.05 {
                                         let mut tip = if self.cfg.locale == Locale::Portuguese {
                                             if tree && has_children {
-                                                format!("deste processo: {:.1}%\ncom os filhos: {:.1}% = {:.1} núcleos\n", p.cpu_pct, cpu_shown, pressure::cores(cpu_shown, self.ncpu as u32))
+                                                format!("deste processo: {:.1}%\ncom os filhos: {:.1}% = {:.1} núcleos\n", p.cpu_pct, cpu_shown, pressure::cores(cpu_shown, ncpu as u32))
                                             } else {
-                                                format!("média: {:.1}% da máquina = {:.1} núcleos\núltimo intervalo: {:.1}%\n", p.cpu_pct, pressure::cores(p.cpu_pct, self.ncpu as u32), p.cpu_raw_pct)
+                                                format!("média: {:.1}% da máquina = {:.1} núcleos\núltimo intervalo: {:.1}%\n", p.cpu_pct, pressure::cores(p.cpu_pct, ncpu as u32), p.cpu_raw_pct)
                                             }
                                         } else if tree && has_children {
-                                            format!("this process: {:.1}%\nwith children: {:.1}% = {:.1} cores\n", p.cpu_pct, cpu_shown, pressure::cores(cpu_shown, self.ncpu as u32))
+                                            format!("this process: {:.1}%\nwith children: {:.1}% = {:.1} cores\n", p.cpu_pct, cpu_shown, pressure::cores(cpu_shown, ncpu as u32))
                                         } else {
-                                            format!("average: {:.1}% of the machine = {:.1} cores\nlast interval: {:.1}%\n", p.cpu_pct, pressure::cores(p.cpu_pct, self.ncpu as u32), p.cpu_raw_pct)
+                                            format!("average: {:.1}% of the machine = {:.1} cores\nlast interval: {:.1}%\n", p.cpu_pct, pressure::cores(p.cpu_pct, ncpu as u32), p.cpu_raw_pct)
                                         };
                                         if p.cpu_children_pct >= 0.05 {
                                             tip.push_str(&if self.cfg.locale == Locale::Portuguese {
@@ -3846,9 +2647,9 @@ impl App {
                                             });
                                         }
                                         if self.cfg.locale == Locale::Portuguese {
-                                            tip.push_str(&format!("\n100% = a máquina inteira ({} núcleos). 1 núcleo cheio vira {:.1}%.", self.ncpu, 100.0 / self.ncpu.max(1) as f32));
+                                            tip.push_str(&format!("\n100% = a máquina inteira ({ncpu} núcleos). 1 núcleo cheio vira {:.1}%.", 100.0 / ncpu.max(1) as f32));
                                         } else {
-                                            tip.push_str(&format!("\n100% = the whole machine ({} threads). One full core is {:.1}%.", self.ncpu, 100.0 / self.ncpu.max(1) as f32));
+                                            tip.push_str(&format!("\n100% = the whole machine ({ncpu} threads). One full core is {:.1}%.", 100.0 / ncpu.max(1) as f32));
                                         }
                                         r.on_hover_text(tip);
                                     }
@@ -4009,7 +2810,7 @@ impl App {
                                         kill = Some((pid, false));
                                         ui.close_menu();
                                     }
-                                    let n = self.subtree_count.get(&pid).copied().unwrap_or(1);
+                                    let n = self.table.subtree_count(pid);
                                     if p.kernel_state == Some('Z') {
                                         if let Some((pname, ppid)) = self.zombie_holder(pid, if p.ppid != 0 { p.ppid } else { p.raw_ppid }) {
                                             if ui.button(if self.cfg.locale == Locale::Portuguese { format!("✖ Finalizar pai: {pname} ({ppid})") } else { format!("✖ Terminate parent: {pname} ({ppid})") }).on_hover_text(self.cfg.locale.text("Zumbi não morre com sinal: já morreu. Some quando o pai recolhe ou cai", "Signals cannot kill a zombie because it is already dead. It disappears when the parent reaps it or exits")).clicked() {
@@ -4106,7 +2907,7 @@ impl App {
             if !self.expanded_apps.remove(&k) {
                 self.expanded_apps.insert(k);
             }
-            self.row_cache.invalidate();
+            self.table.invalidate();
         }
         if let Some(gi) = kill_group {
             self.request_kill_app(gi);
@@ -4566,54 +3367,11 @@ impl App {
         );
     }
 
-    /// Os maiores consumidores para o rodapé. Com o agrupamento ligado soma por app, do
-    /// mesmo jeito que a tabela: "brave ×20 1,8 GB" em vez de quatro PIDs soltos do brave.
-    fn largest_now(&self, n: usize) -> Vec<Largest> {
-        let m = self.cfg.mem_metric;
-        let mut by_key: HashMap<String, Largest> = HashMap::new();
-        for p in &self.procs {
-            let key = if self.cfg.group_apps {
-                identity::of(p).key
-            } else {
-                format!("pid:{}", p.pid)
-            };
-            let bytes = Self::metric_of(m, p);
-            let e = by_key.entry(key).or_insert_with(|| Largest {
-                name: String::new(),
-                cat: self.cat(p.pid),
-                bytes: 0,
-                count: 0,
-                measured: 0,
-                top: 0,
-            });
-            e.bytes += bytes;
-            e.count += 1;
-            if metric_available(m, p) {
-                e.measured += 1;
-            }
-            // Nome e cor do membro mais pesado: é o processo principal do app, não o
-            // helper que por acaso apareceu primeiro em /proc.
-            if e.name.is_empty() || bytes > e.top {
-                e.top = bytes;
-                e.cat = self.cat(p.pid);
-                e.name = if self.cfg.group_apps {
-                    identity::of(p).label
-                } else {
-                    p.name.clone()
-                };
-            }
-        }
-        let mut top: Vec<Largest> = by_key.into_values().collect();
-        top.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
-        top.truncate(n);
-        top
-    }
-
     fn ui_details(&mut self, ui: &mut egui::Ui) {
         let locale = self.cfg.locale;
         let Some(sel) = self.selected else {
             // Estado vazio útil: em vez de só instruir, já responde "quem está comendo minha RAM".
-            let top = self.largest_now(4);
+            let top = self.table.largest_now(4, self.cfg.group_apps);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add_space(10.0);
@@ -4745,11 +3503,11 @@ impl App {
                         if ui.add(egui::Button::new(RichText::new(locale.text("✖ Finalizar", "✖ Terminate")).color(Color32::WHITE)).fill(Color32::from_rgb(170, 50, 50))).clicked() {
                             kill = Some((p.pid, false));
                         }
-                        let n = self.subtree_count.get(&p.pid).copied().unwrap_or(1);
+                        let n = self.table.subtree_count(p.pid);
                         if n > 1
                             && ui
                                 .add(egui::Button::new(RichText::new(if locale == Locale::Portuguese { format!("✖ Finalizar árvore ({n})") } else { format!("✖ Terminate tree ({n})") }).color(Color32::WHITE)).fill(Color32::from_rgb(140, 40, 40)))
-                                .on_hover_text(if locale == Locale::Portuguese { format!("Encerra este processo e todos os {} descendentes — total {}", n - 1, fmt_bytes(self.subtree.get(&p.pid).copied().unwrap_or(0), locale)) } else { format!("Terminates this process and all {} descendants — total {}", n - 1, fmt_bytes(self.subtree.get(&p.pid).copied().unwrap_or(0), locale)) })
+                                .on_hover_text(if locale == Locale::Portuguese { format!("Encerra este processo e todos os {} descendentes — total {}", n - 1, fmt_bytes(self.table.subtree_mem(p.pid), locale)) } else { format!("Terminates this process and all {} descendants — total {}", n - 1, fmt_bytes(self.table.subtree_mem(p.pid), locale)) })
                                 .clicked()
                         {
                             kill = Some((p.pid, true));
@@ -4855,7 +3613,7 @@ impl App {
                 ui.label(RichText::new(locale.text("Origem", "Origin")).weak());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let chain = self.ancestry(p.pid);
+                    let chain = self.table.ancestry(p.pid);
                     if chain.is_empty() {
                         if p.raw_ppid != 0 {
                             // Com o nome guardado a linha para de ser um número sem sentido.
@@ -4947,8 +3705,8 @@ impl App {
                 // Próprio e subárvore em linhas separadas e rotuladas: ler "wininit 5,12 GB"
                 // e concluir que o wininit é o vilão é o mal-entendido nº 1 da visão de árvore.
                 // Ele usa 8 MB; os 5 GB são dos filhos.
-                let sub = self.subtree.get(&p.pid).copied().unwrap_or(self.mem_of(&p));
-                let n = self.subtree_count.get(&p.pid).copied().unwrap_or(1);
+                let sub = self.table.subtree_mem(p.pid);
+                let n = self.table.subtree_count(p.pid);
                 ui.vertical(|ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -5018,23 +3776,6 @@ impl App {
     }
 
     /// Conferência: quanto do "em uso" o app consegue atribuir a alguma coisa.
-    ///
-    /// Existe porque a pergunta natural diante de qualquer monitor de memória é "a lista não
-    /// soma nem perto do total, cadê o resto?" — e nem o Gerenciador de Tarefas responde. A
-    /// base é sempre a memória privada; com working set na coluna a soma passaria de 100% por
-    /// dupla contagem do compartilhado, então o excedente é mostrado à parte, nomeado.
-    #[cfg(target_os = "linux")]
-    fn calculate_linux_memory_summary(&self) -> String {
-        let measured: Vec<_> = self.procs.iter().filter_map(|p| p.linux_memory).collect();
-        let uss: u64 = measured.iter().map(|m| m.0).sum();
-        let pss: u64 = measured.iter().map(|m| m.1).sum();
-        if self.cfg.locale == Locale::Portuguese {
-            format!("Processos: {} de RAM · {} privados · leitura de {}/{} processos.\nRAM divide a memória compartilhada; privado conta apenas páginas exclusivas. Leituras ausentes não entram nas somas. A RAM global também inclui o kernel e outras alocações.", fmt_gb(pss, self.cfg.locale), fmt_gb(uss, self.cfg.locale), measured.len(), self.procs.len())
-        } else {
-            format!("Processes: {} RAM · {} private · readings for {}/{} processes.\nRAM splits shared memory; private counts exclusive pages only. Missing readings are excluded from sums. Global RAM also includes the kernel and other allocations.", fmt_gb(pss, self.cfg.locale), fmt_gb(uss, self.cfg.locale), measured.len(), self.procs.len())
-        }
-    }
-
     fn ui_accounting(&mut self, ui: &mut egui::Ui) {
         let locale = self.cfg.locale;
         let b = self.breakdown();
@@ -5135,7 +3876,7 @@ impl App {
             ));
         }
         if self.cfg.mem_metric != MemMetric::Private {
-            let shown = self.derived.metric_total;
+            let shown = self.table.derived().metric_total;
             tip.push_str(&format!(
                 "{} {} {} {}{}",
                 locale.text("\nA coluna RAM está em", "\nThe RAM column uses"),
@@ -5221,10 +3962,11 @@ impl eframe::App for App {
             self.cfg.mini = step % 10 == 8;
             self.cfg.mem_metric = MemMetric::ALL[step % MemMetric::ALL.len()];
             self.cfg.group_apps = step % 2 == 0;
-            self.row_cache.invalidate();
-            self.derived_dirty = true;
+            self.table.set_metric(self.cfg.mem_metric);
+            self.table.invalidate();
             self.selected = self
-                .procs
+                .table
+                .procs()
                 .iter()
                 .find(|p| p.pid == std::process::id())
                 .map(|p| p.pid);
@@ -5234,7 +3976,7 @@ impl eframe::App for App {
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        self.refresh_derived_if_dirty();
+        self.table.ensure_derived(procs::now_filetime());
         // Fora do ingest: ele retorna cedo quando não há amostra nova, e a verificação
         // de assinatura chega no seu próprio ritmo.
         self.drain_sigs();
@@ -5270,7 +4012,7 @@ impl eframe::App for App {
         }
         if f5 {
             self.sampler.force.store(true, Ordering::Relaxed);
-            self.row_cache.clear();
+            self.table.clear_cache();
         }
         if esc && !ctx.wants_keyboard_input() {
             self.selected = None;
@@ -5311,9 +4053,9 @@ impl eframe::App for App {
         egui::TopBottomPanel::bottom("statusbar").frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(16, 4))).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let count = if locale == Locale::Portuguese {
-                    format!("{} processos ({} exibidos)", self.procs.len(), self.row_cache.shown_count())
+                    format!("{} processos ({} exibidos)", self.table.procs().len(), self.table.shown_count())
                 } else {
-                    format!("{} processes ({} shown)", self.procs.len(), self.row_cache.shown_count())
+                    format!("{} processes ({} shown)", self.table.procs().len(), self.table.shown_count())
                 };
                 ui.label(RichText::new(count).weak().small());
                 ui.separator();
@@ -5325,7 +4067,7 @@ impl eframe::App for App {
                 self.ui_sampling_controls(ui);
                 ui.separator();
                 self.ui_accounting(ui);
-                if self.row_cache.order_frozen() {
+                if self.table.order_frozen() {
                     ui.separator();
                     ui.label(RichText::new(locale.text("ordem congelada", "order frozen")).weak().small())
                         .on_hover_text(locale.text(
@@ -5932,9 +4674,9 @@ impl App {
             }
             if !v.is_addon() {
                 let count = if self.cfg.locale == Locale::Portuguese {
-                    format!("{} · {} na tela", self.procs.len(), self.row_cache.shown_count())
+                    format!("{} · {} na tela", self.table.procs().len(), self.table.shown_count())
                 } else {
-                    format!("{} · {} shown", self.procs.len(), self.row_cache.shown_count())
+                    format!("{} · {} shown", self.table.procs().len(), self.table.shown_count())
                 };
                 ui.label(RichText::new(count).color(MUTED).size(12.5));
             }
@@ -5978,7 +4720,7 @@ impl App {
                     {
                         self.cfg.group_apps = !on;
                         self.cfg_dirty = true;
-                        self.row_cache.invalidate();
+                        self.table.invalidate();
                     }
                 }
                 let plain = |t: &str| egui::Button::new(RichText::new(t).size(13.0)).fill(SURFACE).stroke(Stroke::NONE).corner_radius(8.0);
@@ -5987,16 +4729,16 @@ impl App {
                         self.expanded.clear();
                     }
                     if ui.add(plain(self.cfg.locale.text("Expandir tudo", "Expand all"))).clicked() {
-                        self.expanded = self.children.keys().copied().collect();
+                        self.expanded = self.table.parent_pids().collect();
                     }
                 } else if self.groups_apps_in_view() {
                     if !self.expanded_apps.is_empty() && ui.add(plain(self.cfg.locale.text("Recolher", "Collapse"))).clicked() {
                         self.expanded_apps.clear();
-                        self.row_cache.invalidate();
+                        self.table.invalidate();
                     }
                     if ui.add(plain(self.cfg.locale.text("Expandir tudo", "Expand all"))).clicked() {
-                        self.expanded_apps = self.groups.iter().filter(|g| g.pids.len() >= 2).map(|g| g.key.clone()).collect();
-                        self.row_cache.invalidate();
+                        self.expanded_apps = self.table.groups().iter().filter(|g| g.pids.len() >= 2).map(|g| g.key.clone()).collect();
+                        self.table.invalidate();
                     }
                 }
                 egui::Frame::new()
@@ -6033,7 +4775,7 @@ impl App {
 
             let cpu_pct = self.sys.cpu_pct;
             let cpu_temp = self.cpu_temp();
-            let ncpu = self.ncpu;
+            let ncpu = self.table.ncpu();
             let press = self.pressure_snap();
             let cpu_color = if press.load_hot() { Color32::from_rgb(255, 150, 90) } else { C_CPU };
             let split = self.cpu_split();
@@ -6070,21 +4812,22 @@ impl App {
                 }
             });
 
-            let used = self.mem.used_phys();
-            let total = self.mem.total_phys.max(1);
+            let mem = *self.table.mem();
+            let used = mem.used_phys();
+            let total = mem.total_phys.max(1);
             let ram_pct = Some(used as f32 / total as f32 * 100.0);
             let ram_temp = self.ram_temp();
-            let ram_sub = if self.mem.swap_total > 0 {
-                format!("{} / {} · swap {}", fmt_gb(used, locale), fmt_gb(total, locale), fmt_gb(self.mem.swap_used, locale))
+            let ram_sub = if mem.swap_total > 0 {
+                format!("{} / {} · swap {}", fmt_gb(used, locale), fmt_gb(total, locale), fmt_gb(mem.swap_used, locale))
             } else {
                 format!("{} / {}", fmt_gb(used, locale), fmt_gb(total, locale))
             };
             let ram_color = if press.swap_hot() { Color32::from_rgb(255, 150, 90) } else { C_RAM };
-            let ram_tip = if self.mem.swap_total > 0 {
+            let ram_tip = if mem.swap_total > 0 {
                 if locale == Locale::Portuguese {
-                    format!("RAM física em uso.\nSwap: {} / {}.", fmt_gb(self.mem.swap_used, locale), fmt_gb(self.mem.swap_total, locale))
+                    format!("RAM física em uso.\nSwap: {} / {}.", fmt_gb(mem.swap_used, locale), fmt_gb(mem.swap_total, locale))
                 } else {
-                    format!("Physical RAM in use.\nSwap: {} / {}.", fmt_gb(self.mem.swap_used, locale), fmt_gb(self.mem.swap_total, locale))
+                    format!("Physical RAM in use.\nSwap: {} / {}.", fmt_gb(mem.swap_used, locale), fmt_gb(mem.swap_total, locale))
                 }
             } else {
                 locale.text("RAM física em uso", "Physical RAM in use").into()
@@ -6150,7 +4893,8 @@ impl App {
             if gpu_index != self.gpu_index {
                 self.gpu_index = gpu_index;
                 self.sys.gpu = self.sys.gpu_linux.cards.get(gpu_index).cloned();
-                self.derived_dirty = true;
+                self.table
+                    .set_gpu_pct(self.sys.gpu.as_ref().and_then(|g| g.util_pct));
             }
 
             let disk_pct = self.sys.disk_pct;
@@ -6208,7 +4952,7 @@ impl App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| match pct {
                             Some(p) => {
                                 ui.label(
-                                    RichText::new(Self::fmt_pct(p, locale))
+                                    RichText::new(fmt_pct(p, locale))
                                         .size(20.0)
                                         .strong()
                                         .color(color),
@@ -6288,8 +5032,8 @@ impl App {
         if go {
             self.sort = SortKey::Steal;
             self.sort_desc = true;
-            self.row_cache.invalidate();
-            self.row_cache.thaw();
+            self.table.invalidate();
+            self.table.thaw();
             if let Some(first) = thieves.first() {
                 self.selected = Some(first.pid);
                 self.scroll_to_selected = true;
@@ -6363,8 +5107,8 @@ impl App {
                     self.sort = SortKey::Steal;
                     self.sort_desc = true;
                 }
-                self.row_cache.invalidate();
-                self.row_cache.thaw();
+                self.table.invalidate();
+                self.table.thaw();
             }
             // Chip das linhas que não são processo: interruptor de exibição, não filtro. A
             // memória do kernel continua no medidor e na conferência do rodapé.
@@ -6400,7 +5144,7 @@ impl App {
                 {
                     self.cfg.show_kernel_rows = !on;
                     self.cfg_dirty = true;
-                    self.row_cache.invalidate();
+                    self.table.invalidate();
                 }
             }
             if self.cat_enabled.len() != Category::ALL.len() {
@@ -6692,8 +5436,7 @@ impl App {
                 if metric != self.cfg.mem_metric {
                     self.cfg.mem_metric = metric;
                     self.cfg_dirty = true;
-                    self.derived_dirty = true;
-                    self.row_cache.invalidate();
+                    self.table.set_metric(metric);
                 }
                 ui.label(RichText::new(self.cfg.mem_metric.tip_for(locale)).color(MUTED).size(11.5));
                 ui.separator();
@@ -6721,7 +5464,7 @@ impl App {
                     self.cfg.min_gpu = min_gpu;
                     self.cfg.min_vram_mb = min_vram;
                     self.cfg_dirty = true;
-                    self.row_cache.invalidate();
+                    self.table.invalidate();
                 }
                 // Cortes prontos: o caso de uso real é "cadê quem está comendo agora",
                 // não calibrar quatro DragValues no susto.
@@ -6730,12 +5473,12 @@ impl App {
                     if ui.small_button(locale.text("Só CPU ativa (≥ 3%)", "CPU active only (≥ 3%)")).on_hover_text(locale.text("Esconde quem não está usando CPU agora (corte em 3% da máquina)", "Hides processes not using CPU now (3% of the machine)")).clicked() {
                         self.cfg.min_cpu = 3.0;
                         self.cfg_dirty = true;
-                        self.row_cache.invalidate();
+                        self.table.invalidate();
                     }
                     if ui.small_button(locale.text("Só GPU em uso (≥ 1%)", "GPU in use only (≥ 1%)")).on_hover_text(locale.text("Esconde quem não está com carga na GPU", "Hides processes with no GPU load")).clicked() {
                         self.cfg.min_gpu = 1.0;
                         self.cfg_dirty = true;
-                        self.row_cache.invalidate();
+                        self.table.invalidate();
                     }
                     if ui.add_enabled(cortes_ativos, egui::Button::new(locale.text("Mostrar tudo", "Show all")).small()).on_hover_text(locale.text("Zera os quatro cortes", "Clears all four thresholds")).clicked() {
                         self.cfg.min_mb = 0;
@@ -6743,7 +5486,7 @@ impl App {
                         self.cfg.min_gpu = 0.0;
                         self.cfg.min_vram_mb = 0;
                         self.cfg_dirty = true;
-                        self.row_cache.invalidate();
+                        self.table.invalidate();
                     }
                 });
                 ui.separator();
@@ -6760,82 +5503,30 @@ impl App {
         if locale != old_locale {
             self.cfg.locale = locale;
             self.cfg_dirty = true;
+            self.table.set_locale(locale);
         }
         self.show_prefs = open;
     }
 
-    /// Quanto do medidor do topo a lista consegue explicar. `None` sem leitura de CPU.
-    fn calculate_cpu_split(&self) -> Option<CpuSplit> {
-        let total = self.sys.cpu_pct?;
-        let mut listed = 0.0f32;
-        let mut children = 0.0f32;
-        for p in &self.procs {
-            listed += p.cpu_raw_pct;
-            children += p.cpu_children_pct;
-        }
-        Some(CpuSplit {
-            total,
-            listed,
-            children,
-        })
-    }
-
-    fn refresh_derived_if_dirty(&mut self) {
-        if !self.derived_dirty {
-            return;
-        }
-        let pressure = self.calculate_pressure_snap();
-        let thieves = self.calculate_thieves(pressure.game_open);
-        let breakdown = self.calculate_breakdown();
-        let cpu_split = self.calculate_cpu_split();
-        let cat_totals = self.calculate_cat_totals(self.cfg.mem_metric);
-        let private_cat_totals = self.calculate_cat_totals(MemMetric::Private);
-        let metric_total = self.procs.iter().map(|p| self.mem_of(p)).sum();
-        #[cfg(target_os = "linux")]
-        let linux_memory_summary = self.calculate_linux_memory_summary();
-        #[cfg(not(target_os = "linux"))]
-        let linux_memory_summary = String::new();
-        #[cfg(target_os = "linux")]
-        let linux_memory_available = self
-            .procs
-            .iter()
-            .filter(|p| p.linux_memory.is_some())
-            .count();
-        #[cfg(not(target_os = "linux"))]
-        let linux_memory_available = 0;
-        self.derived = UiDerived {
-            breakdown,
-            pressure,
-            thieves,
-            cpu_split,
-            cat_totals,
-            private_cat_totals,
-            linux_memory_summary,
-            linux_memory_available,
-            metric_total,
-        };
-        self.derived_dirty = false;
-    }
-
     fn breakdown(&self) -> MemBreakdown {
-        self.derived.breakdown
+        self.table.derived().breakdown
     }
 
     fn pressure_snap(&self) -> pressure::Snapshot {
-        self.derived.pressure
+        self.table.derived().pressure
     }
 
     fn thieves(&self) -> Vec<pressure::Thief> {
-        self.derived.thieves.clone()
+        self.table.derived().thieves.clone()
     }
 
     fn cpu_split(&self) -> Option<CpuSplit> {
-        self.derived.cpu_split
+        self.table.derived().cpu_split
     }
 
     #[cfg(target_os = "linux")]
     fn linux_memory_summary(&self) -> &str {
-        &self.derived.linux_memory_summary
+        &self.table.derived().linux_memory_summary
     }
 
     fn push_hist(&mut self) {
@@ -6847,224 +5538,17 @@ impl App {
             }
         };
         push(&mut self.hist_cpu, self.sys.cpu_pct);
-        let total = self.mem.total_phys.max(1);
+        let mem = self.table.mem();
+        let total = mem.total_phys.max(1);
         push(
             &mut self.hist_ram,
-            Some(self.mem.used_phys() as f32 / total as f32 * 100.0),
+            Some(mem.used_phys() as f32 / total as f32 * 100.0),
         );
         push(
             &mut self.hist_gpu,
             self.sys.gpu.as_ref().and_then(|g| g.util_pct),
         );
         push(&mut self.hist_disk, self.sys.disk_pct);
-    }
-}
-
-/// O que a linha `Row::CpuGap` mostra: o buraco do medidor, quem recolheu os processos
-/// curtos (o kernel credita o filho ao pai) e quem nasceu com a ordem congelada.
-#[derive(Clone, Debug, PartialEq)]
-struct CpuGap {
-    split: CpuSplit,
-    /// Pais que recolheram filhos curtos: % em filhos já encerrados.
-    parents: Vec<NameShare>,
-    /// Nascidos depois do congelamento: % de CPU.
-    born: Vec<NameShare>,
-}
-
-/// Processos somados pelo nome: um build solta quarenta `clang++`, e quarenta linhas
-/// de 0,7% escondem que juntos são 27%.
-#[derive(Clone, Debug, PartialEq)]
-struct NameShare {
-    name: String,
-    count: usize,
-    pct: f32,
-}
-
-impl NameShare {
-    fn label(&self, locale: Locale) -> String {
-        if self.count > 1 {
-            format!("{} ×{} {}", self.name, self.count, App::fmt_pct(self.pct, locale))
-        } else {
-            format!("{} {}", self.name, App::fmt_pct(self.pct, locale))
-        }
-    }
-}
-
-/// Soma por nome, do maior pro menor (empate: nome, pra ordem não piscar).
-fn by_name<'a>(items: impl Iterator<Item = (&'a str, f32)>) -> Vec<NameShare> {
-    let mut acc: HashMap<&str, (usize, f32)> = HashMap::new();
-    for (name, pct) in items {
-        let e = acc.entry(name).or_default();
-        e.0 += 1;
-        e.1 += pct;
-    }
-    let mut out: Vec<NameShare> = acc
-        .into_iter()
-        .map(|(name, (count, pct))| NameShare {
-            name: name.to_string(),
-            count,
-            pct,
-        })
-        .collect();
-    out.sort_by(|a, b| b.pct.total_cmp(&a.pct).then_with(|| a.name.cmp(&b.name)));
-    out
-}
-
-impl CpuGap {
-    /// Os nascidos já estão em `split.listed`, mas sem linha: entram aqui pra coluna
-    /// visível continuar somando o medidor.
-    fn total(&self) -> f32 {
-        self.split.unlisted() + self.born.iter().map(|b| b.pct).sum::<f32>()
-    }
-
-    /// Texto curto da coluna "Quem abriu": os maiores responsáveis primeiro.
-    fn summary(&self, locale: Locale) -> String {
-        let mut parts: Vec<String> = self
-            .born
-            .iter()
-            .filter(|b| b.pct >= 0.5)
-            .take(3)
-            .map(|b| format!("{} {}", locale.text("novo:", "new:"), b.label(locale)))
-            .collect();
-        let kids: Vec<String> = self
-            .parents
-            .iter()
-            .filter(|p| p.pct >= 0.5)
-            .take(3)
-            .map(|p| p.label(locale))
-            .collect();
-        if !kids.is_empty() {
-            parts.push(format!(
-                "{} {}",
-                locale.text("filhos curtos de", "short children of"),
-                kids.join(", ")
-            ));
-        }
-        if parts.is_empty() {
-            return locale
-                .text(
-                    "processos de vida curta e kernel",
-                    "short-lived processes and kernel",
-                )
-                .to_string();
-        }
-        parts.join(" · ")
-    }
-
-    fn tip(&self, locale: Locale) -> String {
-        let mut t = locale
-            .text(
-                "CPU que o medidor do topo cobrou e nenhuma outra linha mostra. Com ela, a coluna soma o medidor.\n\n",
-                "CPU the top meter charged that no other row shows. With it, the column adds up to the meter.\n\n",
-            )
-            .to_string();
-        t.push_str(&self.split.explain(locale));
-        if !self.parents.is_empty() {
-            t.push_str(locale.text(
-                "\n\nQuem recolheu os processos curtos (o kernel credita o filho ao pai):",
-                "\n\nWho reaped the short-lived processes (the kernel credits the child to the parent):",
-            ));
-            for p in self.parents.iter().take(8) {
-                t.push_str(&format!("\n  {}", p.label(locale)));
-            }
-        }
-        if !self.born.is_empty() {
-            t.push_str(locale.text(
-                "\n\nNasceram com a ordem congelada (ganham linha quando o mouse sair da tabela):",
-                "\n\nStarted while the order was frozen (they get a row when the pointer leaves the table):",
-            ));
-            for b in self.born.iter().take(8) {
-                t.push_str(&format!("\n  {}", b.label(locale)));
-            }
-        }
-        t
-    }
-}
-
-/// Medidor do topo (o que o kernel cobrou de todos os núcleos) contra a soma da lista.
-/// A diferença é o que nenhuma linha mostra: processo que nasceu e morreu entre duas
-/// amostras, interrupções e trabalho do kernel fora de qualquer PID.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct CpuSplit {
-    total: f32,
-    /// Σ `cpu_raw_pct` dos processos vivos agora, na mesma janela do medidor.
-    listed: f32,
-    /// Σ `cpu_children_pct`: filhos já encerrados, creditados ao pai. Parte do `unlisted`.
-    children: f32,
-}
-
-impl CpuSplit {
-    /// O que o medidor cobrou e a lista não mostra. Nunca negativo: a lista pode passar do
-    /// medidor por 1–2 pontos porque as duas janelas não fecham no mesmo microssegundo.
-    fn unlisted(&self) -> f32 {
-        (self.total - self.listed).max(0.0)
-    }
-
-    /// Chip vermelho no card só quando a diferença engana de verdade: pelo menos 3 pontos
-    /// e um quinto do medidor. Fora disso, a conta fecha no arredondamento e a linha some.
-    fn unlisted_chip(&self, locale: Locale) -> Option<(String, String)> {
-        let u = self.unlisted();
-        if u < 3.0 || u < self.total * 0.2 {
-            return None;
-        }
-        Some((
-            format!(
-                "{} {}",
-                locale.text("fora da lista", "not listed"),
-                App::fmt_pct(u, locale)
-            ),
-            self.explain(locale),
-        ))
-    }
-
-    fn explain(&self, locale: Locale) -> String {
-        let u = self.unlisted();
-        let kids = self.children.min(u);
-        let rest = u - kids;
-        let mut t = if locale == Locale::Portuguese {
-            format!(
-                "Na lista agora: {} (soma de todos os processos, mesmo os que arredondam pra 0,0%).\nFora da lista: {}",
-                App::fmt_pct(self.listed, locale),
-                App::fmt_pct(u, locale),
-            )
-        } else {
-            format!(
-                "Listed now: {} (sum of all processes, including those rounded to 0.0%).\nNot listed: {}",
-                App::fmt_pct(self.listed, locale),
-                App::fmt_pct(u, locale),
-            )
-        };
-        if kids >= 0.05 {
-            if locale == Locale::Portuguese {
-                t.push_str(&format!(
-                    "\n  · {} em processos que nasceram e morreram entre duas amostras (rg, git, cc, shells). O pai mostra isso como “+filhos” na coluna CPU.",
-                    App::fmt_pct(kids, locale)
-                ));
-            } else {
-                t.push_str(&format!(
-                    "\n  · {} in processes that started and exited between two samples (rg, git, cc, shells). The parent shows this as “+children” in the CPU column.",
-                    App::fmt_pct(kids, locale)
-                ));
-            }
-        }
-        if rest >= 0.05 {
-            if locale == Locale::Portuguese {
-                t.push_str(&format!(
-                    "\n  · {} em interrupções, trabalho do kernel sem PID e processos curtos ainda sem pai que os recolhesse.",
-                    App::fmt_pct(rest, locale)
-                ));
-            } else {
-                t.push_str(&format!(
-                    "\n  · {} in interrupts, kernel work without a PID, and short-lived processes whose parent has not reaped them yet.",
-                    App::fmt_pct(rest, locale)
-                ));
-            }
-        }
-        t.push_str(locale.text(
-            "\n\nIntervalo menor (a cada 1s) pega mais processo curto na lista.",
-            "\n\nA shorter interval (every 1s) captures more short-lived processes in the list.",
-        ));
-        t
     }
 }
 
@@ -7178,15 +5662,6 @@ fn pid_still_same(pid: u32, _created: i64) -> bool {
     }
 }
 
-fn metric_available(metric: MemMetric, p: &ProcInfo) -> bool {
-    #[cfg(target_os = "linux")]
-    if matches!(metric, MemMetric::Proportional) {
-        return p.linux_memory.is_some();
-    }
-    let _ = (metric, p);
-    true
-}
-
 fn private_memory_text(p: &ProcInfo, locale: Locale) -> String {
     if metric_available(MemMetric::Private, p) {
         fmt_bytes(p.private_ws, locale)
@@ -7242,48 +5717,5 @@ fn aggregate_memory_text(bytes: u64, complete: bool, locale: Locale) -> String {
         fmt_bytes(bytes, locale)
     } else {
         format!("≥ {}", fmt_bytes(bytes, locale))
-    }
-}
-
-#[cfg(test)]
-mod cpu_gap_tests {
-    use super::{by_name, CpuGap, CpuSplit, Locale};
-
-    fn gap(born: &[(&str, f32)], parents: &[(&str, f32)]) -> CpuGap {
-        CpuGap {
-            split: CpuSplit {
-                total: 100.0,
-                listed: 79.0,
-                children: 15.0,
-            },
-            parents: by_name(parents.iter().copied()),
-            born: by_name(born.iter().copied()),
-        }
-    }
-
-    #[test]
-    fn row_adds_the_unlisted_gap_and_processes_born_while_frozen() {
-        // Medidor 100%, vivos somam 79% (o cue4mesh novo incluso, mas sem linha). A linha
-        // tem que levar os 21% do buraco mais os 36% do nascido, senão a coluna fecha em 64%.
-        let g = gap(&[("cue4mesh", 36.0)], &[]);
-        assert!((g.total() - 57.0).abs() < 1e-4);
-        assert!((gap(&[], &[]).total() - 21.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn summary_names_who_is_behind_the_gap() {
-        // Quarenta clang++ de 0,5% cada somam 20% e passam o cue4mesh: o nome que pesa
-        // aparece uma vez, com a contagem.
-        let mut born = vec![("cue4mesh", 15.0), ("sh", 0.1)];
-        born.extend(std::iter::repeat_n(("clang++", 0.5), 40));
-        let g = gap(&born, &[("dotnet", 12.0), ("node", 11.0)]);
-        assert_eq!(
-            g.summary(Locale::Portuguese),
-            "novo: clang++ ×40 20% · novo: cue4mesh 15% · filhos curtos de dotnet 12%, node 11%"
-        );
-        assert_eq!(
-            gap(&[], &[]).summary(Locale::English),
-            "short-lived processes and kernel"
-        );
     }
 }

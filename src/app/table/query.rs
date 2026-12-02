@@ -1,16 +1,17 @@
-//! Snapshot queries. The caller supplies indices, category decisions and steal
-//! ranking, so this module never collects data, reads a clock or changes the OS.
+//! Filtering, memory-metric projection, and unified sorting across processes and app groups.
 
-use super::SortKey;
+use std::cmp::Ordering;
+use std::collections::HashSet;
+
 use crate::categories::Category;
 use crate::config::MemMetric;
 use crate::identity;
+use crate::kit::MB;
 use crate::procs::ProcInfo;
-use std::collections::{HashMap, HashSet};
 
-const MB: u64 = 1024 * 1024;
+use super::SortKey;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(in crate::app) struct ResourceFilter {
     pub min_mb: u32,
     pub min_cpu: f32,
@@ -18,190 +19,25 @@ pub(in crate::app) struct ResourceFilter {
     pub min_vram_mb: u32,
 }
 
-/// Borrowed, already indexed snapshot. All fields are read-only query inputs.
-pub(in crate::app) struct ProcessQuery<'a> {
-    pub procs: &'a [ProcInfo],
-    pub by_pid: &'a HashMap<u32, usize>,
-    pub cats: &'a HashMap<u32, Category>,
-    pub subtree: &'a HashMap<u32, u64>,
-    pub subtree_cpu: &'a HashMap<u32, f32>,
-    pub cat_enabled: &'a HashSet<Category>,
-    pub metric: MemMetric,
-    pub resources: ResourceFilter,
-    pub grouped: bool,
-}
-
-impl ProcessQuery<'_> {
-    fn proc(&self, pid: u32) -> Option<&ProcInfo> {
-        self.by_pid.get(&pid).map(|&i| &self.procs[i])
+impl ResourceFilter {
+    pub(super) fn is_active(&self) -> bool {
+        self.min_mb > 0 || self.min_cpu > 0.0 || self.min_gpu > 0.0 || self.min_vram_mb > 0
     }
 
-    fn cat(&self, pid: u32) -> Category {
-        self.cats.get(&pid).copied().unwrap_or(Category::Other)
-    }
-
-    fn mem_of(&self, p: &ProcInfo) -> u64 {
-        metric_of(self.metric, p)
-    }
-
-    /// Search normalization belongs here so rebuild and reconciliation agree.
-    pub(in crate::app) fn matching_pids(&self, search: &str) -> Vec<u32> {
-        let search = search.trim().to_lowercase();
-        self.procs
-            .iter()
-            .filter(|p| self.passes(p, &search))
-            .map(|p| p.pid)
-            .collect()
-    }
-
-    pub(in crate::app) fn count_matches(&self, search: &str) -> usize {
-        let search = search.trim().to_lowercase();
-        self.procs
-            .iter()
-            .filter(|p| self.passes(p, &search))
-            .count()
-    }
-
-    pub(in crate::app) fn passes_resources(
-        &self,
-        ram: u64,
-        cpu: f32,
-        gpu: Option<f32>,
-        vram: Option<u64>,
-    ) -> bool {
-        if ram < self.resources.min_mb as u64 * MB {
+    pub(super) fn passes(&self, ram: u64, cpu: f32, gpu: Option<f32>, vram: Option<u64>) -> bool {
+        if ram < self.min_mb as u64 * MB {
             return false;
         }
-        if self.resources.min_cpu > 0.0 && cpu < self.resources.min_cpu {
+        if self.min_cpu > 0.0 && cpu < self.min_cpu {
             return false;
         }
-        if self.resources.min_gpu > 0.0 && gpu.unwrap_or(0.0) < self.resources.min_gpu {
+        if self.min_gpu > 0.0 && gpu.unwrap_or(0.0) < self.min_gpu {
             return false;
         }
-        if self.resources.min_vram_mb > 0
-            && vram.unwrap_or(0) < self.resources.min_vram_mb as u64 * MB
-        {
+        if self.min_vram_mb > 0 && vram.unwrap_or(0) < self.min_vram_mb as u64 * MB {
             return false;
         }
         true
-    }
-
-    fn passes(&self, p: &ProcInfo, search: &str) -> bool {
-        if !self.cat_enabled.contains(&self.cat(p.pid)) {
-            return false;
-        }
-        if !self.grouped
-            && !self.passes_resources(self.mem_of(p), p.cpu_pct, p.gpu_load, p.gpu_vram)
-        {
-            return false;
-        }
-        if !search.is_empty() {
-            let pid_s = p.pid.to_string();
-            let id = identity::of(p);
-            let hit = p.name_lower.contains(search)
-                || id.label.to_lowercase().contains(search)
-                || pid_s == search
-                || p.exe_path.to_lowercase().contains(search)
-                || p.cmdline.to_lowercase().contains(search)
-                || p.launcher.short().to_lowercase().contains(search)
-                || p.window_title
-                    .as_deref()
-                    .map(|t| t.to_lowercase().contains(search))
-                    .unwrap_or(false);
-            if !hit {
-                return false;
-            }
-        }
-        true
-    }
-
-    pub(in crate::app) fn sort_pids(
-        &self,
-        pids: &mut [u32],
-        tree: bool,
-        key: SortKey,
-        desc: bool,
-        steal_rank: impl Fn(&ProcInfo) -> u8,
-    ) {
-        pids.sort_by(|a, b| {
-            let (pa, pb) = match (self.proc(*a), self.proc(*b)) {
-                (Some(x), Some(y)) => (x, y),
-                _ => return std::cmp::Ordering::Equal,
-            };
-            let ord = match key {
-                SortKey::Name => pa.name_lower.cmp(&pb.name_lower).then(pa.pid.cmp(&pb.pid)),
-                SortKey::Ram => {
-                    if tree {
-                        self.subtree
-                            .get(a)
-                            .unwrap_or(&0)
-                            .cmp(self.subtree.get(b).unwrap_or(&0))
-                    } else {
-                        self.mem_of(pa).cmp(&self.mem_of(pb))
-                    }
-                }
-                SortKey::Cat => self
-                    .cat(*a)
-                    .cmp(&self.cat(*b))
-                    .then(self.mem_of(pb).cmp(&self.mem_of(pa))),
-                SortKey::Pid => pa.pid.cmp(&pb.pid),
-                SortKey::Cpu => {
-                    // Na Árvore compara a subárvore, como a RAM: o pai sobe junto com
-                    // os filhos que estão comendo núcleo.
-                    let (ca, cb) = if tree {
-                        (
-                            self.subtree_cpu.get(a).copied().unwrap_or(pa.cpu_pct),
-                            self.subtree_cpu.get(b).copied().unwrap_or(pb.cpu_pct),
-                        )
-                    } else {
-                        // Filhos já encerrados contam: o shell que disparou dez `rg` de
-                        // 0,3 s é quem explica o CPU, e sem isso ele ficava no fim da lista.
-                        (
-                            pa.cpu_pct + pa.cpu_children_pct,
-                            pb.cpu_pct + pb.cpu_children_pct,
-                        )
-                    };
-                    ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
-                }
-                SortKey::Gpu => pa
-                    .gpu_load
-                    .unwrap_or(-1.0)
-                    .partial_cmp(&pb.gpu_load.unwrap_or(-1.0))
-                    .unwrap_or(std::cmp::Ordering::Equal),
-                SortKey::Vram => pa.gpu_vram.unwrap_or(0).cmp(&pb.gpu_vram.unwrap_or(0)),
-                SortKey::State => {
-                    let sa = (pa.focused, pa.has_window, pa.kernel_state == Some('Z'));
-                    let sb = (pb.focused, pb.has_window, pb.kernel_state == Some('Z'));
-                    sa.cmp(&sb)
-                }
-                SortKey::Disk => pa
-                    .disk_bps
-                    .partial_cmp(&pb.disk_bps)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-                SortKey::Age => pb.create_time.cmp(&pa.create_time),
-                SortKey::Parent => {
-                    let na = self
-                        .proc(pa.ppid)
-                        .map(|p| p.name_lower.as_str())
-                        .unwrap_or("");
-                    let nb = self
-                        .proc(pb.ppid)
-                        .map(|p| p.name_lower.as_str())
-                        .unwrap_or("");
-                    na.cmp(nb).then(self.mem_of(pb).cmp(&self.mem_of(pa)))
-                }
-                SortKey::Steal => steal_rank(pa).cmp(&steal_rank(pb)).then(
-                    pa.cpu_pct
-                        .partial_cmp(&pb.cpu_pct)
-                        .unwrap_or(std::cmp::Ordering::Equal),
-                ),
-            };
-            // Desempate por PID depois da inversão. Sem ele, as dezenas de processos
-            // empatados em "–" na coluna CPU trocavam de lugar a cada amostra e a lista
-            // inteira piscava embaixo do que você estava tentando ler.
-            let ord = if desc { ord.reverse() } else { ord };
-            ord.then(pa.pid.cmp(&pb.pid))
-        });
     }
 }
 
@@ -212,5 +48,110 @@ pub(in crate::app) fn metric_of(m: MemMetric, p: &ProcInfo) -> u64 {
         MemMetric::WorkingSet => p.working_set,
         MemMetric::Private => p.private_ws,
         MemMetric::Commit => p.commit,
+    }
+}
+
+pub(in crate::app) fn metric_available(metric: MemMetric, p: &ProcInfo) -> bool {
+    #[cfg(target_os = "linux")]
+    if matches!(metric, MemMetric::Proportional) {
+        return p.linux_memory.is_some();
+    }
+    let _ = (metric, p);
+    true
+}
+
+pub(super) fn matches_process(
+    p: &ProcInfo,
+    cat: Category,
+    metric: MemMetric,
+    cat_enabled: &HashSet<Category>,
+    resources: &ResourceFilter,
+    grouped: bool,
+    search_lower: &str,
+) -> bool {
+    if !cat_enabled.contains(&cat) {
+        return false;
+    }
+    if !grouped && !resources.passes(metric_of(metric, p), p.cpu_pct, p.gpu_load, p.gpu_vram) {
+        return false;
+    }
+    if !search_lower.is_empty() {
+        let pid_s = p.pid.to_string();
+        let id = identity::of(p);
+        let hit = p.name_lower.contains(search_lower)
+            || id.label.to_lowercase().contains(search_lower)
+            || pid_s == search_lower
+            || p.exe_path.to_lowercase().contains(search_lower)
+            || p.cmdline.to_lowercase().contains(search_lower)
+            || p.launcher.short().to_lowercase().contains(search_lower)
+            || p.window_title
+                .as_deref()
+                .map(|t| t.to_lowercase().contains(search_lower))
+                .unwrap_or(false);
+        if !hit {
+            return false;
+        }
+    }
+    true
+}
+
+/// Unified sort key projection shared by single-process rows and `AppGroup` rows so all
+/// 12 `SortKey` columns share identical comparison, NaN fallback, and direction handling.
+pub(super) struct SortFields<'a> {
+    pub name_lower: &'a str,
+    pub name_tiebreak_pid: Option<u32>,
+    pub ram: u64,
+    pub cat: Category,
+    pub pid_key: u32,
+    pub cpu: f32,
+    pub gpu: f32,
+    pub vram: u64,
+    pub state: (bool, bool, bool),
+    pub disk: f64,
+    pub create_time: i64,
+    pub parent_name: &'a str,
+    pub parent_uses_ram_tie: bool,
+    pub steal_rank: u8,
+    pub steal_cpu: f32,
+}
+
+pub(super) fn cmp_sort_fields(
+    key: SortKey,
+    desc: bool,
+    a: &SortFields<'_>,
+    b: &SortFields<'_>,
+) -> Ordering {
+    let ord = match key {
+        SortKey::Name => a
+            .name_lower
+            .cmp(b.name_lower)
+            .then(a.name_tiebreak_pid.cmp(&b.name_tiebreak_pid)),
+        SortKey::Ram => a.ram.cmp(&b.ram),
+        SortKey::Cat => a.cat.cmp(&b.cat).then(b.ram.cmp(&a.ram)),
+        SortKey::Pid => a.pid_key.cmp(&b.pid_key),
+        SortKey::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(Ordering::Equal),
+        SortKey::Gpu => a.gpu.partial_cmp(&b.gpu).unwrap_or(Ordering::Equal),
+        SortKey::Vram => a.vram.cmp(&b.vram),
+        SortKey::State => a.state.cmp(&b.state),
+        SortKey::Disk => a.disk.partial_cmp(&b.disk).unwrap_or(Ordering::Equal),
+        SortKey::Age => b.create_time.cmp(&a.create_time),
+        SortKey::Parent => {
+            let o = a.parent_name.cmp(b.parent_name);
+            if a.parent_uses_ram_tie {
+                o.then(b.ram.cmp(&a.ram))
+            } else {
+                o
+            }
+        }
+        SortKey::Steal => a.steal_rank.cmp(&b.steal_rank).then(
+            a.steal_cpu
+                .partial_cmp(&b.steal_cpu)
+                .unwrap_or(Ordering::Equal),
+        ),
+    };
+    if desc {
+        ord.reverse()
+    } else {
+        ord
     }
 }
