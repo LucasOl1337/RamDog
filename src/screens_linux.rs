@@ -1,16 +1,13 @@
 //! Hyprland window management: monitor map, drag/drop, grids and reusable scenarios.
 use crate::{
     config::{Config, Locale, ScreenPreset, ScreenSlot},
+    kit::{self, AddonAction, ACCENT_FG},
     linux::{self, Job},
     procs::ProcInfo,
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
-pub enum ScreenOut {
-    Toast(String, bool),
-    SaveCfg,
-}
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Monitor {
@@ -436,7 +433,7 @@ impl Screens {
         ui: &mut egui::Ui,
         _procs: &[ProcInfo],
         cfg: &mut Config,
-    ) -> Vec<ScreenOut> {
+    ) -> Vec<AddonAction> {
         let mut out = Vec::new();
         let locale = cfg.locale;
         self.layout.poll();
@@ -484,7 +481,7 @@ impl Screens {
                     .selectable_value(&mut cfg.screen_grid, id.into(), label)
                     .changed()
                 {
-                    out.push(ScreenOut::SaveCfg);
+                    out.push(AddonAction::SaveCfg);
                 }
             }
             if ui
@@ -494,7 +491,7 @@ impl Screens {
                 )
                 .changed()
             {
-                out.push(ScreenOut::SaveCfg);
+                out.push(AddonAction::SaveCfg);
             }
             if ui
                 .add_enabled(
@@ -654,7 +651,7 @@ impl Screens {
                     self.preset.trim().into(),
                     capture(&self.layout.value, &self.selected),
                 );
-                out.push(ScreenOut::SaveCfg);
+                out.push(AddonAction::SaveCfg);
             }
         });
         for (name, preset) in &mut cfg.screen_presets {
@@ -679,7 +676,7 @@ impl Screens {
                             )
                             .changed()
                         {
-                            out.push(ScreenOut::SaveCfg);
+                            out.push(AddonAction::SaveCfg);
                         }
                     });
                 }
@@ -742,10 +739,10 @@ impl Screens {
                                         });
                                     }
                                     if window.floating {
-                                        crate::kit::badge(
+                                        kit::badge(
                                             ui,
                                             cfg.locale.text("flutuando", "floating"),
-                                            crate::app::ACCENT_FG,
+                                            ACCENT_FG,
                                         );
                                     }
                                 },

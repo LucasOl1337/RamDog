@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, Layout, RichText};
 
-use crate::app::{fmt_age, MUTED};
 use crate::categories::Category;
 use crate::config::Locale;
 use crate::hwtemp::HwTemp;
 use crate::identity::Kind;
+use crate::kit::{fmt_age, AddonAction, MUTED};
 use crate::procs::ProcInfo;
 use crate::sweep::{self, Lineage, Owner};
 
@@ -59,11 +59,6 @@ const PROTECTED: &[&str] = &[
 ];
 const TETO_UNIT: &str = "cpu-teto.service";
 const CALMA_UNIT: &str = "ventoinha-calma.service";
-
-pub enum HeatOut {
-    Kill(Vec<u32>),
-    Toast(String, bool),
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
@@ -361,7 +356,7 @@ impl Heat {
         cat: &dyn Fn(u32) -> Category,
         auto: bool,
         locale: Locale,
-    ) -> Vec<HeatOut> {
+    ) -> Vec<AddonAction> {
         let mut out = self.poll_jobs();
         if self.status.poll() {
             if let Some(e) = &self.status.error {
@@ -453,7 +448,7 @@ impl Heat {
             }
             self.log.truncate(LOG_MAX);
             if !kill.is_empty() {
-                out.push(HeatOut::Kill(kill));
+                out.push(AddonAction::Kill(kill));
             }
         }
         out
@@ -478,15 +473,15 @@ impl Heat {
         self.rapl = Some((now, e));
     }
 
-    fn poll_jobs(&mut self) -> Vec<HeatOut> {
+    fn poll_jobs(&mut self) -> Vec<AddonAction> {
         let mut out = Vec::new();
         self.jobs.retain(|rx| match rx.try_recv() {
             Ok(Ok(m)) => {
-                out.push(HeatOut::Toast(m, false));
+                out.push(AddonAction::Toast(m, false));
                 false
             }
             Ok(Err(e)) => {
-                out.push(HeatOut::Toast(e, true));
+                out.push(AddonAction::Toast(e, true));
                 false
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => true,
@@ -559,7 +554,7 @@ impl Heat {
         locale: Locale,
         hw: &HwTemp,
         auto: &mut bool,
-    ) -> Vec<HeatOut> {
+    ) -> Vec<AddonAction> {
         let mut out = self.poll_jobs();
         let en = locale == Locale::English;
         crate::kit::intro(ui, locale.text(
@@ -590,7 +585,7 @@ impl Heat {
                 ))
                 .changed()
             {
-                out.push(HeatOut::Toast(
+                out.push(AddonAction::Toast(
                     if *auto {
                         locale.text("Largados quentes morrem sozinhos a partir de agora", "Hot left-behind processes will be killed automatically")
                     } else {
@@ -614,7 +609,7 @@ impl Heat {
                         format!("Confirmar: matar {n_detached} largado(s)")
                     };
                     if ui.add(crate::kit::danger(&label)).clicked() {
-                        out.push(HeatOut::Kill(detached.clone()));
+                        out.push(AddonAction::Kill(detached.clone()));
                         self.confirm = None;
                     }
                 } else {
@@ -696,7 +691,7 @@ impl Heat {
         out
     }
 
-    fn row(&mut self, ui: &mut egui::Ui, r: &Row, locale: Locale, out: &mut Vec<HeatOut>) {
+    fn row(&mut self, ui: &mut egui::Ui, r: &Row, locale: Locale, out: &mut Vec<AddonAction>) {
         let en = locale == Locale::English;
         crate::kit::row(ui, |ui| {
             ui.horizontal(|ui| {
@@ -736,7 +731,7 @@ impl Heat {
                     match r.class {
                         Class::Detached => {
                             if ui.add(crate::kit::danger(locale.text("Matar", "Kill"))).clicked() {
-                                out.push(HeatOut::Kill(r.kill.clone()));
+                                out.push(AddonAction::Kill(r.kill.clone()));
                             }
                         }
                         Class::Service | Class::InUse if confirming => {
@@ -754,7 +749,7 @@ impl Heat {
                                     Some(u) if r.class == Class::Service => {
                                         self.stop_service(r.pid, u.clone(), locale)
                                     }
-                                    _ => out.push(HeatOut::Kill(r.kill.clone())),
+                                    _ => out.push(AddonAction::Kill(r.kill.clone())),
                                 }
                             }
                         }

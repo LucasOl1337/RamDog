@@ -1,12 +1,8 @@
 //! Desperdício é Windows (Defender, SCM, Appx). No Linux/macOS a aba existe e explica.
 
 use crate::config::Locale;
+use crate::kit::AddonAction;
 use crate::procs::ProcInfo;
-
-pub enum DrainOut {
-    Toast(String, bool),
-    Kill(Vec<u32>),
-}
 
 pub struct Drains;
 
@@ -21,7 +17,7 @@ impl Drains {
         _procs: &[ProcInfo],
         _is_admin: bool,
         locale: Locale,
-    ) -> Vec<DrainOut> {
+    ) -> Vec<AddonAction> {
         ui.add_space(16.0);
         ui.label(locale.text(
             "Segundo plano (Defender, serviços, Appx) só existe no Windows e no Linux.",

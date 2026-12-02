@@ -2,12 +2,8 @@
 //! No Linux/macOS a aba existe e explica por quê.
 
 use crate::config::Config;
+use crate::kit::AddonAction;
 use crate::procs::ProcInfo;
-
-pub enum ScreenOut {
-    Toast(String, bool),
-    SaveCfg,
-}
 
 pub struct Screens;
 
@@ -21,7 +17,7 @@ impl Screens {
         ui: &mut egui::Ui,
         _procs: &[ProcInfo],
         cfg: &mut Config,
-    ) -> Vec<ScreenOut> {
+    ) -> Vec<AddonAction> {
         ui.add_space(16.0);
         ui.label(cfg.locale.text(
             "A visão Telas arrasta janelas entre monitores, encaixa em grades e aplica cenários.",

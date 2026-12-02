@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, Layout, Rect, RichText, Sense, Stroke, TextureHandle, Vec2};
 
-use crate::app::{fmt_bytes_short, set_number_locale};
+use crate::kit::{self, fmt_bytes_short, fmt_num};
 use crate::categories::{self, is_critical, Category};
 use crate::config::{Config, Locale};
 use crate::metrics::SysSample;
@@ -97,14 +97,14 @@ impl Palette {
     fn ramdog() -> Self {
         Self {
             dark: true,
-            bg: crate::app::BG,
-            surface: crate::app::PANEL,
-            hover: crate::app::SURFACE,
-            line: crate::app::LINE,
-            text: crate::app::TEXT,
-            muted: crate::app::MUTED,
-            accent: crate::app::ACCENT,
-            selected: crate::app::ACCENT_BG,
+            bg: kit::BG,
+            surface: kit::PANEL,
+            hover: kit::SURFACE,
+            line: kit::LINE,
+            text: kit::TEXT,
+            muted: kit::MUTED,
+            accent: kit::ACCENT,
+            selected: kit::ACCENT_BG,
             danger: Color32::from_rgb(224, 108, 117),
         }
     }
@@ -163,7 +163,7 @@ impl Palette {
     }
 
     fn apply(&self, ctx: &egui::Context) {
-        crate::app::setup_fonts(ctx);
+        kit::setup_fonts(ctx);
         let mut v = if self.dark {
             egui::Visuals::dark()
         } else {
@@ -758,8 +758,8 @@ impl Gerenciador {
                 self.metric(ui, mem_label, used as f32 / total as f32 * 100.0)
                     .on_hover_text(format!(
                         "{} / {}",
-                        fmt_bytes_short(used),
-                        fmt_bytes_short(total)
+                        fmt_bytes_short(used, self.cfg.locale),
+                        fmt_bytes_short(total, self.cfg.locale)
                     ));
                 if let Some(c) = self.sys.cpu_pct {
                     self.metric(ui, "CPU", c);
@@ -774,7 +774,7 @@ impl Gerenciador {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.label(RichText::new(label).size(10.5).color(pal.muted));
             ui.label(
-                RichText::new(format!("{}%", num(pct as f64, 1)))
+                RichText::new(format!("{}%", fmt_num(pct as f64, 1, self.cfg.locale)))
                     .monospace()
                     .size(19.0)
                     .color(pal.accent),
@@ -1013,7 +1013,7 @@ impl Gerenciador {
             format!(
                 "{arrow} {}  {n} · {}",
                 self.t("SISTEMA", "SYSTEM"),
-                fmt_bytes_short(ram)
+                fmt_bytes_short(ram, self.cfg.locale)
             ),
             egui::FontId::proportional(10.5),
             color,
@@ -1031,8 +1031,8 @@ impl Gerenciador {
         let (r, resp) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
         let text = match (self.show_small, self.pt()) {
-            (false, true) => format!("+ {n} pequenos · {}", fmt_bytes_short(ram)),
-            (false, false) => format!("+ {n} small · {}", fmt_bytes_short(ram)),
+            (false, true) => format!("+ {n} pequenos · {}", fmt_bytes_short(ram, self.cfg.locale)),
+            (false, false) => format!("+ {n} small · {}", fmt_bytes_short(ram, self.cfg.locale)),
             (true, true) => "recolher os pequenos".into(),
             (true, false) => "hide small ones".into(),
         };
@@ -1179,7 +1179,7 @@ impl Gerenciador {
         p.text(
             c.right_center(),
             egui::Align2::RIGHT_CENTER,
-            format!("{}%", num(e.cpu as f64, 1)),
+            format!("{}%", fmt_num(e.cpu as f64, 1, self.cfg.locale)),
             mono.clone(),
             cpu_color,
         );
@@ -1192,9 +1192,9 @@ impl Gerenciador {
             m.right_center(),
             egui::Align2::RIGHT_CENTER,
             if e.ram_partial {
-                format!("≥ {}", fmt_bytes_short(e.ram))
+                format!("≥ {}", fmt_bytes_short(e.ram, self.cfg.locale))
             } else {
-                fmt_bytes_short(e.ram)
+                fmt_bytes_short(e.ram, self.cfg.locale)
             },
             mono,
             ram_color,
@@ -1449,7 +1449,7 @@ impl Gerenciador {
 
 impl eframe::App for Gerenciador {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        set_number_locale(self.cfg.locale);
+        let _ = self.cfg.locale;
         self.ingest(ctx);
         self.keyboard(ctx);
         let pal = self.pal;
@@ -1515,15 +1515,6 @@ fn mem_of(p: &ProcInfo) -> u64 {
         return pss;
     }
     p.private_ws
-}
-
-fn num(v: f64, decimals: usize) -> String {
-    let s = format!("{v:.decimals$}");
-    if crate::app::english_numbers() {
-        s
-    } else {
-        s.replace('.', ",")
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1715,7 +1706,7 @@ fn dump() {
             e.detail,
             e.pids.len(),
             e.cpu,
-            fmt_bytes_short(e.ram),
+            fmt_bytes_short(e.ram, cfg.locale),
             if e.protected { "\tprotegido" } else { "" },
             e.key
         );

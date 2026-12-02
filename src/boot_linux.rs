@@ -1,5 +1,6 @@
 use crate::{
     config::Config,
+    kit::{self, AddonAction},
     linux::Job,
     procs::ProcInfo,
     startup_linux::{self, Inventory},
@@ -7,11 +8,6 @@ use crate::{
 };
 use serde_json::json;
 use std::collections::BTreeMap;
-pub enum BootOut {
-    Toast(String, bool),
-    Kill(Vec<u32>),
-    SaveCfg,
-}
 #[derive(Default)]
 pub struct Boot {
     scan: Job<Inventory>,
@@ -54,7 +50,7 @@ impl Boot {
         _admin: bool,
         cfg: &mut Config,
         _tracker: &usage::Tracker,
-    ) -> Vec<BootOut> {
+    ) -> Vec<AddonAction> {
         let mut out = Vec::new();
         self.scan.poll();
         if self.action.poll() {
@@ -114,7 +110,7 @@ impl Boot {
                     .map(|e| (e.id.clone(), e.enabled))
                     .collect();
                 cfg.boot_presets.insert(self.preset.trim().into(), states);
-                out.push(BootOut::SaveCfg);
+                out.push(AddonAction::SaveCfg);
             }
             egui::ComboBox::from_id_salt("linux-boot-preset")
                 .selected_text(locale.text("Carregar preset", "Load preset"))
@@ -249,7 +245,7 @@ impl Boot {
                             ui.label(
                                 egui::RichText::new(
                                     e.memory
-                                        .map(crate::app::fmt_bytes)
+                                        .map(|b| kit::fmt_bytes(b, locale))
                                         .unwrap_or_else(|| "—".into()),
                                 )
                                 .monospace()

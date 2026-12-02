@@ -1,17 +1,13 @@
 use egui::{Align, Color32, Layout, RichText, Vec2};
 use serde_json::json;
 
-use crate::app::MUTED;
+use crate::kit::{self, AddonAction, MUTED};
 use crate::{
     config::Locale,
     linux::Job,
     procs::ProcInfo,
     startup_linux::{self, Inventory, Source},
 };
-pub enum DrainOut {
-    Toast(String, bool),
-    Kill(Vec<u32>),
-}
 #[derive(Default)]
 pub struct Drains {
     scan: Job<Inventory>,
@@ -60,8 +56,7 @@ impl Drains {
         _procs: &[ProcInfo],
         _admin: bool,
         locale: Locale,
-    ) -> Vec<DrainOut> {
-        use crate::kit;
+    ) -> Vec<AddonAction> {
         self.scan.poll();
         if self.action.poll() {
             self.scan.start(move || startup_linux::scan_for(locale));
@@ -212,7 +207,7 @@ impl Drains {
                                         ui.label(
                                             RichText::new(
                                                 e.memory
-                                                    .map(crate::app::fmt_bytes)
+                                                    .map(|b| kit::fmt_bytes(b, locale))
                                                     .unwrap_or_else(|| "—".into()),
                                             )
                                             .monospace()

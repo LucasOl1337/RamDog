@@ -13,44 +13,35 @@ use std::time::Instant;
 use egui::{Align, Color32, Layout, Rect, RichText, Stroke, StrokeKind, TextureHandle, Vec2};
 use egui_extras::{Column, TableBuilder, TableRow};
 
-use crate::boot::{Boot, BootOut};
+use crate::boot::Boot;
 use crate::categories::{self, classify, is_critical, Category};
-use crate::clean::{Clean, CleanOut};
+use crate::clean::Clean;
 use crate::config::{Config, Locale, MemMetric, Tool, ViewMode};
-use crate::drains::{DrainOut, Drains};
-use crate::heat::{Heat, HeatOut};
+use crate::drains::Drains;
+use crate::heat::Heat;
 use crate::hwtemp::HwTemp;
 use crate::identity;
+use crate::kit::{
+    fmt_age, fmt_bps, fmt_bytes, fmt_bytes_short, fmt_gb, fmt_num, launcher_label,
+    open_in_explorer, setup_style, AddonAction, ACCENT, ACCENT_BG, ACCENT_FG, BG, GB, LINE, MB,
+    MUTED, PANEL, SURFACE, SURFACE_HI, TEXT, THERM_STAB_BG, THERM_STAB_FG, THERM_WARN_BG,
+    THERM_WARN_FG,
+};
 use crate::knowledge;
 use crate::metrics::SysSample;
 use crate::pressure::{self, StealKind};
 use crate::procs::{self, KernelMem, MemStatus, ProcInfo};
 use crate::sampler::{self, SamplerHandle};
-use crate::screens::{ScreenOut, Screens};
+use crate::screens::Screens;
 use crate::signature::{self, SigInfo};
-use crate::sweep::{Sweep, SweepOut};
+use crate::sweep::Sweep;
 use crate::usage;
 
-const MB: u64 = 1024 * 1024;
-const GB: u64 = 1024 * 1024 * 1024;
 const ROW_H: f32 = 40.0;
 /// Avatar da linha (ícone ou inicial).
 const AVATAR: f32 = 26.0;
 /// Barra lateral, cards e histórico dos medidores.
 const NAV_W: f32 = 200.0;
-
-/// Rótulos de origem que nascem em português na coleta (launcher e identidade) e
-/// precisam sair no idioma da interface.
-pub(crate) fn launcher_label(label: String, locale: Locale) -> String {
-    if locale == Locale::English {
-        if label == "projeto" {
-            return "project".into();
-        }
-        label.replace("desktop (navegador)", "desktop (browser)")
-    } else {
-        label
-    }
-}
 const NAV_ITEM_H: f32 = 34.0;
 const CARD_R: f32 = 12.0;
 const CARD_PAD: f32 = 12.0;
@@ -641,7 +632,7 @@ impl App {
                 self.cfg.heat_auto_kill,
                 self.cfg.locale,
             );
-            self.handle_heat(evs);
+            self.dispatch_addon_actions(evs);
         }
         self.row_cache.snapshot_changed();
         self.derived_dirty = true;
@@ -1377,24 +1368,24 @@ impl App {
         out
     }
 
-    fn cpu_cell(cpu_pct: f32, ncpu: usize) -> (String, Color32) {
+    fn cpu_cell(cpu_pct: f32, ncpu: usize, locale: Locale) -> (String, Color32) {
         // Sempre % da máquina: uma unidade só na coluna. "0.8×" acima de "0.9%" não
         // ordenava aos olhos de ninguém. Os núcleos equivalentes ficam na cor e no hover —
         // e na própria célula quando a Disputa está ligada (`cpu_cell_disputa`).
         let cores = pressure::cores(cpu_pct, ncpu as u32);
         if cores >= 0.8 {
             (
-                format!("{}%", pt_num(cpu_pct as f64, 0)),
+                format!("{}%", fmt_num(cpu_pct as f64, 0, locale)),
                 Color32::from_rgb(255, 150, 90),
             )
         } else if cores >= 0.25 {
             (
-                format!("{}%", pt_num(cpu_pct as f64, 1)),
+                format!("{}%", fmt_num(cpu_pct as f64, 1, locale)),
                 Color32::from_rgb(230, 210, 120),
             )
         } else if cpu_pct >= 0.05 {
             (
-                format!("{}%", pt_num(cpu_pct as f64, 1)),
+                format!("{}%", fmt_num(cpu_pct as f64, 1, locale)),
                 Color32::from_rgb(200, 200, 200),
             )
         } else {
@@ -1404,8 +1395,14 @@ impl App {
 
     /// Célula de CPU com a Disputa ligada: núcleos equivalentes em destaque ("14.2×"), o %
     /// da máquina menor ao lado. É a unidade que faz um processo problemático saltar da lista.
-    fn cpu_cell_disputa(ui: &mut egui::Ui, cpu_pct: f32, ncpu: usize, muted_pct: Color32) {
-        let (pct_txt, c) = Self::cpu_cell(cpu_pct, ncpu);
+    fn cpu_cell_disputa(
+        ui: &mut egui::Ui,
+        cpu_pct: f32,
+        ncpu: usize,
+        muted_pct: Color32,
+        locale: Locale,
+    ) {
+        let (pct_txt, c) = Self::cpu_cell(cpu_pct, ncpu, locale);
         let cores = pressure::cores(cpu_pct, ncpu as u32);
         if cores < 0.05 {
             ui.label(num("–").color(Color32::from_gray(110)));
@@ -1462,7 +1459,7 @@ impl App {
                     if !l.tmpfs.is_empty() {
                         tip.push_str(locale.text("\n\nOcupado por tmpfs:", "\n\nUsed per tmpfs:"));
                         for (dir, bytes) in l.tmpfs.iter().filter(|(_, b)| *b > 0) {
-                            tip.push_str(&format!("\n{dir}  {}", fmt_bytes_short(*bytes)));
+                            tip.push_str(&format!("\n{dir}  {}", fmt_bytes_short(*bytes, locale)));
                         }
                     }
                     if !l.tmp_top.is_empty() {
@@ -1470,7 +1467,7 @@ impl App {
                             locale.text("\n\nPastas que mais pesam:", "\n\nHeaviest folders:"),
                         );
                         for (dir, bytes) in &l.tmp_top {
-                            tip.push_str(&format!("\n{}  {dir}", fmt_bytes_short(*bytes)));
+                            tip.push_str(&format!("\n{}  {dir}", fmt_bytes_short(*bytes, locale)));
                         }
                     }
                 }
@@ -1479,9 +1476,9 @@ impl App {
                         tip.push_str(&format!(
                             "\n\n{} {} {} {}.",
                             locale.text("O zram guarda", "zram holds"),
-                            fmt_bytes_short(l.zram_orig),
+                            fmt_bytes_short(l.zram_orig, locale),
                             locale.text("descomprimidos em", "uncompressed in"),
-                            fmt_bytes_short(l.zram_used)
+                            fmt_bytes_short(l.zram_used, locale)
                         ));
                     }
                     let mut top: Vec<&ProcInfo> =
@@ -1495,7 +1492,7 @@ impl App {
                         for p in top.into_iter().take(8) {
                             tip.push_str(&format!(
                                 "\n{}  {} (PID {})",
-                                fmt_bytes_short(p.swap),
+                                fmt_bytes_short(p.swap, locale),
                                 identity::of(p).label,
                                 p.pid
                             ));
@@ -2377,9 +2374,9 @@ impl App {
         let mut parts = Vec::new();
         if signaled > 0 {
             parts.push(if english {
-                format!("{signaled} terminated, ~{} freed", fmt_bytes(freed))
+                format!("{signaled} terminated, ~{} freed", fmt_bytes(freed, self.cfg.locale))
             } else {
-                format!("{signaled} finalizado(s), ~{} liberados", fmt_bytes(freed))
+                format!("{signaled} finalizado(s), ~{} liberados", fmt_bytes(freed, self.cfg.locale))
             });
         }
         if gone > 0 {
@@ -2619,25 +2616,26 @@ impl App {
     /// faixas precisam caber dentro do total, e o working set conta página compartilhada
     /// uma vez por processo que a mapeia.
     fn ram_gauge(&self, ui: &mut egui::Ui, width: f32) {
+        let locale = self.cfg.locale;
         #[cfg(target_os = "linux")]
         if cfg!(target_os = "linux") {
             let used = self.mem.used_phys();
             let total = self.mem.total_phys.max(1);
             let mut tip = format!(
                 "{} {} {} (MemTotal − MemAvailable).\n{}",
-                fmt_gb(used),
-                self.cfg.locale.text("em uso de", "used of"),
-                fmt_gb(total),
+                fmt_gb(used, locale),
+                locale.text("em uso de", "used of"),
+                fmt_gb(total, locale),
                 self.linux_memory_summary()
             );
             if let Some((committed, limit)) = self.mem.linux_commit {
-                if self.cfg.locale == Locale::Portuguese {
-                    tip.push_str(&format!("\nCommit global: {} / {} (Committed_AS / CommitLimit). Pode exceder o limite conforme a política de overcommit.", fmt_gb(committed), fmt_gb(limit)));
+                if locale == Locale::Portuguese {
+                    tip.push_str(&format!("\nCommit global: {} / {} (Committed_AS / CommitLimit). Pode exceder o limite conforme a política de overcommit.", fmt_gb(committed, locale), fmt_gb(limit, locale)));
                 } else {
-                    tip.push_str(&format!("\nGlobal commit: {} / {} (Committed_AS / CommitLimit). It may exceed the limit depending on the overcommit policy.", fmt_gb(committed), fmt_gb(limit)));
+                    tip.push_str(&format!("\nGlobal commit: {} / {} (Committed_AS / CommitLimit). It may exceed the limit depending on the overcommit policy.", fmt_gb(committed, locale), fmt_gb(limit, locale)));
                 }
             } else {
-                tip.push_str(self.cfg.locale.text(
+                tip.push_str(locale.text(
                     "\nCommit global: indisponível.",
                     "\nGlobal commit: unavailable.",
                 ));
@@ -2683,50 +2681,48 @@ impl App {
         p.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
         // O compromisso saía numa linha extra embaixo da barra — era a única linha que só a
         // RAM tinha, e era ela que desalinhava a fileira inteira dos medidores. Vive aqui.
-        let mut tip = if self.cfg.locale == Locale::Portuguese {
+        let mut tip = if locale == Locale::Portuguese {
             format!(
                 "{} em uso de {}\ncompromisso {} / {} (RAM + arquivo de paginação)\n",
-                fmt_gb(b.used),
-                fmt_gb(total),
-                fmt_gb(self.mem.used_commit()),
-                fmt_gb(self.mem.total_commit)
+                fmt_gb(b.used, locale),
+                fmt_gb(total, locale),
+                fmt_gb(self.mem.used_commit(), locale),
+                fmt_gb(self.mem.total_commit, locale)
             )
         } else {
             format!(
                 "{} used of {}\ncommit {} / {} (RAM + paging file)\n",
-                fmt_gb(b.used),
-                fmt_gb(total),
-                fmt_gb(self.mem.used_commit()),
-                fmt_gb(self.mem.total_commit)
+                fmt_gb(b.used, locale),
+                fmt_gb(total, locale),
+                fmt_gb(self.mem.used_commit(), locale),
+                fmt_gb(self.mem.total_commit, locale)
             )
         };
         for (c, t) in &segs {
             tip.push_str(&format!(
                 "\n{}  {}",
-                c.label_for(self.cfg.locale),
-                fmt_bytes_short(*t)
+                c.label_for(locale),
+                fmt_bytes_short(*t, locale)
             ));
         }
         tip.push_str(&format!(
             "\n\n{}  {}",
-            self.cfg
-                .locale
-                .text("Processos (privado)", "Processes (private)"),
-            fmt_bytes_short(b.private)
+            locale.text("Processos (privado)", "Processes (private)"),
+            fmt_bytes_short(b.private, locale)
         ));
         if b.kernel_ok {
             for (kind, bytes) in b.parts() {
                 tip.push_str(&format!(
                     "\n{}  {}",
-                    kind.label_for(self.cfg.locale),
-                    fmt_bytes_short(bytes)
+                    kind.label_for(locale),
+                    fmt_bytes_short(bytes, locale)
                 ));
             }
         }
         tip.push_str(&format!(
             "\n{}  {}",
-            SysRow::SharedAndCache.label_for(self.cfg.locale),
-            fmt_bytes_short(b.shared_and_cache)
+            SysRow::SharedAndCache.label_for(locale),
+            fmt_bytes_short(b.shared_and_cache, locale)
         ));
         if !self.hwtemp.dimm_temps.is_empty() {
             tip.push_str(
@@ -2767,9 +2763,9 @@ impl App {
     /// Percentual com resolução variável: abaixo de 10% mostra uma casa decimal, porque um
     /// medidor que só sabe dizer "0%" quando a carga real oscila em 0,3–2% parece travado —
     /// mesmo funcionando certo. Acima de 10% a casa decimal só seria ruído.
-    fn fmt_pct(p: f32) -> String {
+    fn fmt_pct(p: f32, locale: Locale) -> String {
         let decimals = if p < 10.0 { 1 } else { 0 };
-        format!("{}%", pt_num(p as f64, decimals))
+        format!("{}%", fmt_num(p as f64, decimals, locale))
     }
 
     fn meter_bar(
@@ -2869,18 +2865,37 @@ impl App {
             let cpu_sub = self
                 .sys
                 .load1
-                .map(|l| format!("{} {}", locale.text("carga", "load"), pt_num(l as f64, 1)))
+                .map(|l| {
+                    format!(
+                        "{} {}",
+                        locale.text("carga", "load"),
+                        fmt_num(l as f64, 1, locale)
+                    )
+                })
                 .unwrap_or_default();
             ui.horizontal(|ui| {
-                Self::meter_tile(ui, w, "CPU", cpu_pct, self.cpu_temp(), &cpu_sub, |ui, w| {
-                    Self::meter_bar(ui, w, cpu_pct, locale.text("Uso de CPU", "CPU usage"));
-                });
+                Self::meter_tile(
+                    ui,
+                    w,
+                    "CPU",
+                    cpu_pct,
+                    self.cpu_temp(),
+                    &cpu_sub,
+                    locale,
+                    |ui, w| {
+                        Self::meter_bar(ui, w, cpu_pct, locale.text("Uso de CPU", "CPU usage"));
+                    },
+                );
                 let used = self.mem.used_phys();
                 let total = self.mem.total_phys.max(1);
                 let sub = if self.mem.swap_used >= GB {
-                    format!("{} / {} +swap", fmt_gb(used), fmt_gb(total))
+                    format!(
+                        "{} / {} +swap",
+                        fmt_gb(used, locale),
+                        fmt_gb(total, locale)
+                    )
                 } else {
-                    format!("{} / {}", fmt_gb(used), fmt_gb(total))
+                    format!("{} / {}", fmt_gb(used, locale), fmt_gb(total, locale))
                 };
                 Self::meter_tile(
                     ui,
@@ -2889,6 +2904,7 @@ impl App {
                     Some(used as f32 / total as f32 * 100.0),
                     self.ram_temp(),
                     &sub,
+                    locale,
                     |ui, w| self.ram_gauge(ui, w),
                 );
             });
@@ -2909,7 +2925,11 @@ impl App {
                             ),
                         },
                         if g.mem_total > 0 {
-                            format!("{} / {}", fmt_gb(g.mem_used), fmt_gb(g.mem_total))
+                            format!(
+                                "{} / {}",
+                                fmt_gb(g.mem_used, locale),
+                                fmt_gb(g.mem_total, locale)
+                            )
                         } else {
                             String::new()
                         },
@@ -2934,15 +2954,24 @@ impl App {
                             .to_string(),
                     ),
                 };
-                Self::meter_tile(ui, w, "GPU", gpu_pct, gpu_temp, &gpu_sub, |ui, w| {
-                    Self::meter_bar(ui, w, gpu_pct, gpu_tip);
-                });
+                Self::meter_tile(
+                    ui,
+                    w,
+                    "GPU",
+                    gpu_pct,
+                    gpu_temp,
+                    &gpu_sub,
+                    locale,
+                    |ui, w| {
+                        Self::meter_bar(ui, w, gpu_pct, gpu_tip);
+                    },
+                );
                 let disk_pct = self.sys.disk_pct;
                 let disk_sub = self
                     .sys
                     .disk_bps
                     .filter(|bps| *bps >= 1024.0)
-                    .map(fmt_bps)
+                    .map(|bps| fmt_bps(bps, locale))
                     .unwrap_or_default();
                 Self::meter_tile(
                     ui,
@@ -2951,6 +2980,7 @@ impl App {
                     disk_pct,
                     Temp::None,
                     &disk_sub,
+                    locale,
                     |ui, w| {
                         Self::meter_bar(ui, w, disk_pct, disk_usage_tip(locale));
                     },
@@ -3216,6 +3246,7 @@ impl App {
         pct: Option<f32>,
         temp: Temp,
         sub: &str,
+        locale: Locale,
         bar: impl FnOnce(&mut egui::Ui, f32),
     ) {
         ui.allocate_ui_with_layout(Vec2::new(w, TILE_H), Layout::top_down(Align::Min), |ui| {
@@ -3253,7 +3284,7 @@ impl App {
                 match pct {
                     Some(p) => {
                         ui.label(
-                            RichText::new(Self::fmt_pct(p))
+                            RichText::new(Self::fmt_pct(p, locale))
                                 .monospace()
                                 .size(19.0)
                                 .strong()
@@ -3338,18 +3369,13 @@ impl App {
 
     /// Conteúdo de um addon e o que ele devolve (avisos, pedidos de matar, gravar config).
     fn ui_addon_body(&mut self, ui: &mut egui::Ui, v: ViewMode) {
-        match v {
+        let actions = match v {
             ViewMode::Drains => {
                 let is_admin = self.is_admin;
                 let procs = std::mem::take(&mut self.procs);
                 let evs = self.drains.ui(ui, &procs, is_admin, self.cfg.locale);
                 self.procs = procs;
-                for ev in evs {
-                    match ev {
-                        DrainOut::Toast(m, err) => self.toast(m, err),
-                        DrainOut::Kill(pids) => self.request_kill_many(&pids),
-                    }
-                }
+                evs
             }
             ViewMode::Boot => {
                 // A fileira de filtros some enquanto um addon está na tela, então o Partida
@@ -3378,26 +3404,18 @@ impl App {
                     .boot
                     .ui(ui, &procs, &search, is_admin, &mut self.cfg, &self.usage);
                 self.procs = procs;
-                for ev in evs {
-                    match ev {
-                        BootOut::Toast(m, err) => self.toast(m, err),
-                        BootOut::SaveCfg => self.cfg_dirty = true,
-                        BootOut::Kill(pids) => self.request_kill_many(&pids),
-                    }
-                }
+                evs
             }
             ViewMode::Screens => {
                 let procs = std::mem::take(&mut self.procs);
                 let evs = self.screens.ui(ui, &procs, &mut self.cfg);
                 self.procs = procs;
-                for ev in evs {
-                    match ev {
-                        ScreenOut::Toast(m, err) => self.toast(m, err),
-                        ScreenOut::SaveCfg => self.cfg_dirty = true,
-                    }
-                }
+                evs
             }
-            ViewMode::Thermal => self.ui_thermal(ui, self.cfg.locale),
+            ViewMode::Thermal => {
+                self.ui_thermal(ui, self.cfg.locale);
+                Vec::new()
+            }
             ViewMode::Clean => {
                 // A Limpeza precisa da métrica de RAM escolhida e do lock do usuário, sem
                 // conhecer o App: recebe os dois como closures.
@@ -3413,36 +3431,9 @@ impl App {
                 let procs = std::mem::take(&mut self.procs);
                 let evs = self.clean.ui(ui, &procs, &mem, &is_locked, self.cfg.locale);
                 self.procs = procs;
-                for ev in evs {
-                    match ev {
-                        CleanOut::Toast(m, err) => self.toast(m, err),
-                        CleanOut::Kill(pids) => {
-                            // O addon já filtra protegidos, mas a lista pode ter mudado
-                            // entre o frame e o clique.
-                            let pids: Vec<u32> = pids
-                                .into_iter()
-                                .filter(|pid| self.proc(*pid).is_some_and(|p| !self.is_locked(p)))
-                                .collect();
-                            self.request_kill_many(&pids)
-                        }
-                    }
-                }
+                evs
             }
-            ViewMode::Sweep => {
-                for ev in self.sweep.ui(ui, self.cfg.locale) {
-                    match ev {
-                        SweepOut::Kill(pids) => {
-                            // A classificação é da última amostra; confere o lock de novo.
-                            let pids: Vec<u32> = pids
-                                .into_iter()
-                                .filter(|pid| self.proc(*pid).is_some_and(|p| !self.is_locked(p)))
-                                .collect();
-                            self.request_kill_many(&pids)
-                        }
-                        SweepOut::Toast(m) => self.toast(m, false),
-                    }
-                }
-            }
+            ViewMode::Sweep => self.sweep.ui(ui, self.cfg.locale),
             ViewMode::Heat => {
                 let hw = self.hwtemp.clone();
                 let mut auto = self.cfg.heat_auto_kill;
@@ -3451,26 +3442,28 @@ impl App {
                     self.cfg.heat_auto_kill = auto;
                     self.cfg_dirty = true;
                 }
-                self.handle_heat(evs);
+                evs
             }
-            _ => {}
-        }
+            _ => Vec::new(),
+        };
+        self.dispatch_addon_actions(actions);
     }
 
-    fn handle_heat(&mut self, evs: Vec<HeatOut>) {
-        for ev in evs {
-            match ev {
-                HeatOut::Kill(pids) => {
-                    // A lista é da última varredura; confere o lock de novo.
+    fn dispatch_addon_actions(&mut self, actions: Vec<AddonAction>) {
+        for action in actions {
+            match action {
+                AddonAction::Kill(pids) => {
+                    // Every addon kill passes through the same lock filter before executing.
                     let pids: Vec<u32> = pids
                         .into_iter()
                         .filter(|pid| self.proc(*pid).is_some_and(|p| !self.is_locked(p)))
                         .collect();
                     if !pids.is_empty() {
-                        self.request_kill_many(&pids)
+                        self.request_kill_many(&pids);
                     }
                 }
-                HeatOut::Toast(m, err) => self.toast(m, err),
+                AddonAction::Toast(msg, err) => self.toast(msg, err),
+                AddonAction::SaveCfg => self.cfg_dirty = true,
             }
         }
     }
@@ -3734,7 +3727,7 @@ impl App {
                             row.col(|ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.add_space(2.0);
-                                    ui.label(num(fmt_bytes(bytes)).color(kind.color()).strong());
+                                    ui.label(num(fmt_bytes(bytes, self.cfg.locale)).color(kind.color()).strong());
                                 });
                             });
                             // CPU, GPU, VRAM, Disco, Tempo
@@ -3772,7 +3765,7 @@ impl App {
                             });
                             row.col(|_ui| {});
                             row.col(|ui| {
-                                let (txt, c) = Self::cpu_cell(total, self.ncpu);
+                                let (txt, c) = Self::cpu_cell(total, self.ncpu, self.cfg.locale);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(num(txt).color(c).strong());
                                 });
@@ -3810,7 +3803,7 @@ impl App {
                             row.col(|ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.add_space(2.0);
-                                    ui.label(num(fmt_bytes(total)).strong().color(cat.color()));
+                                    ui.label(num(fmt_bytes(total, self.cfg.locale)).strong().color(cat.color()));
                                 });
                             });
                             for _ in 0..5 {
@@ -3838,7 +3831,7 @@ impl App {
                             let (has_window, focused, leftover, origin) =
                                 (g.has_window, g.focused, g.leftover.clone(), g.origin.clone());
                             let ram_complete = g.pids.iter().filter_map(|pid| self.proc(*pid)).all(|p| metric_available(self.cfg.mem_metric, p));
-                            let ram_label = aggregate_memory_text(ram, ram_complete);
+                            let ram_label = aggregate_memory_text(ram, ram_complete, self.cfg.locale);
                             let count = g.pids.len();
                             let collapsed = !self.expanded_apps.contains(&key) && self.search.trim().is_empty();
                             row.col(|ui| {
@@ -3903,7 +3896,7 @@ impl App {
                                 });
                             });
                             row.col(|ui| {
-                                let (txt, c) = Self::cpu_cell(cpu, self.ncpu);
+                                let (txt, c) = Self::cpu_cell(cpu, self.ncpu, self.cfg.locale);
                                 let tip = if self.cfg.locale == Locale::Portuguese {
                                     format!("{cpu:.1}% da máquina ({} núcleos) = {:.1} núcleos equivalentes.\n\n100% = a máquina inteira. Processo que come 1 núcleo aparece como {:.1}% — por isso some na lista por RAM.", self.ncpu, pressure::cores(cpu, self.ncpu as u32), 100.0 / self.ncpu.max(1) as f32)
                                 } else {
@@ -3911,7 +3904,7 @@ impl App {
                                 };
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if disputa_on {
-                                        ui.scope(|ui| Self::cpu_cell_disputa(ui, cpu, self.ncpu, MUTED)).response.on_hover_text(tip);
+                                        ui.scope(|ui| Self::cpu_cell_disputa(ui, cpu, self.ncpu, MUTED, self.cfg.locale)).response.on_hover_text(tip);
                                     } else {
                                         ui.label(num(txt).color(c).strong()).on_hover_text(tip);
                                     }
@@ -3937,7 +3930,7 @@ impl App {
                                     if !vram_known {
                                         ui.label(num("–").color(MUTED));
                                     } else {
-                                        ui.label(num(fmt_bytes(vram)).color(ui_text_color(ui_dark())).strong());
+                                        ui.label(num(fmt_bytes(vram, self.cfg.locale)).color(ui_text_color(ui_dark())).strong());
                                     }
                                 });
                             });
@@ -3947,7 +3940,7 @@ impl App {
                                     if disk < 1024.0 {
                                         ui.label(num("–").color(MUTED));
                                     } else {
-                                        ui.label(num(fmt_bps(disk)).color(ui_text_color(ui_dark())).strong());
+                                        ui.label(num(fmt_bps(disk, self.cfg.locale)).color(ui_text_color(ui_dark())).strong());
                                     }
                                 });
                             });
@@ -4116,8 +4109,8 @@ impl App {
                                 let label = if !metric_available(self.cfg.mem_metric, &p) && !(tree && has_children) {
                                     "—".to_string()
                                 } else if tree && has_children {
-                                    aggregate_memory_text(shown, self.subtree_memory_available(pid))
-                                } else { fmt_bytes(shown) };
+                                    aggregate_memory_text(shown, self.subtree_memory_available(pid), self.cfg.locale)
+                                } else { fmt_bytes(shown, self.cfg.locale) };
                                 let mut t = num(label).color(ram_color(shown, text_color));
                                 if tree && has_children {
                                     t = t.strong();
@@ -4128,9 +4121,9 @@ impl App {
                                     if tree && has_children && shown != own {
                                         let n = self.subtree_count.get(&pid).copied().unwrap_or(1) - 1;
                                         let tip = if self.cfg.locale == Locale::Portuguese {
-                                            format!("Deste processo: {}\nCom os {} filhos: {}\n\nA coluna soma a subárvore inteira — o número grande costuma ser dos filhos, não deste processo.", fmt_bytes(own), n, fmt_bytes(shown))
+                                            format!("Deste processo: {}\nCom os {} filhos: {}\n\nA coluna soma a subárvore inteira — o número grande costuma ser dos filhos, não deste processo.", fmt_bytes(own, self.cfg.locale), n, fmt_bytes(shown, self.cfg.locale))
                                         } else {
-                                            format!("This process: {}\nWith its {} children: {}\n\nThe column sums the entire subtree — the large number usually belongs to children, not this process.", fmt_bytes(own), n, fmt_bytes(shown))
+                                            format!("This process: {}\nWith its {} children: {}\n\nThe column sums the entire subtree — the large number usually belongs to children, not this process.", fmt_bytes(own, self.cfg.locale), n, fmt_bytes(shown, self.cfg.locale))
                                         };
                                         r.on_hover_text(tip);
                                     }
@@ -4144,11 +4137,11 @@ impl App {
                                 } else {
                                     p.cpu_pct
                                 };
-                                let (txt, c) = Self::cpu_cell(cpu_shown, self.ncpu);
+                                let (txt, c) = Self::cpu_cell(cpu_shown, self.ncpu, self.cfg.locale);
                                 let c = if c == Color32::from_rgb(200, 200, 200) { text_color } else { c };
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let r = if disputa_on {
-                                        ui.scope(|ui| Self::cpu_cell_disputa(ui, cpu_shown, self.ncpu, MUTED)).response
+                                        ui.scope(|ui| Self::cpu_cell_disputa(ui, cpu_shown, self.ncpu, MUTED, self.cfg.locale)).response
                                     } else {
                                         ui.label(num(txt).color(c))
                                     };
@@ -4231,7 +4224,7 @@ impl App {
                                     match p.gpu_vram {
                                         None => ui.label(num("–").color(MUTED)),
                                         Some(0) => ui.label(num("–").color(MUTED)),
-                                        Some(v) => ui.label(num(fmt_bytes(v)).color(text_color)),
+                                        Some(v) => ui.label(num(fmt_bytes(v, self.cfg.locale)).color(text_color)),
                                     };
                                 });
                             });
@@ -4244,7 +4237,7 @@ impl App {
                                     if p.disk_bps < 1024.0 {
                                         ui.label(num("–").color(MUTED));
                                     } else {
-                                        ui.label(num(fmt_bps(p.disk_bps)).color(text_color));
+                                        ui.label(num(fmt_bps(p.disk_bps, self.cfg.locale)).color(text_color));
                                     }
                                 });
                             });
@@ -4977,7 +4970,7 @@ impl App {
                         num(if t.measured == 0 {
                             "—".into()
                         } else {
-                            aggregate_memory_text(t.bytes, t.measured == t.count)
+                            aggregate_memory_text(t.bytes, t.measured == t.count, locale)
                         })
                         .color(ram_color(t.bytes, MUTED)),
                     );
@@ -5091,7 +5084,7 @@ impl App {
                         if n > 1
                             && ui
                                 .add(egui::Button::new(RichText::new(if locale == Locale::Portuguese { format!("✖ Finalizar árvore ({n})") } else { format!("✖ Terminate tree ({n})") }).color(Color32::WHITE)).fill(Color32::from_rgb(140, 40, 40)))
-                                .on_hover_text(if locale == Locale::Portuguese { format!("Encerra este processo e todos os {} descendentes — total {}", n - 1, fmt_bytes(self.subtree.get(&p.pid).copied().unwrap_or(0))) } else { format!("Terminates this process and all {} descendants — total {}", n - 1, fmt_bytes(self.subtree.get(&p.pid).copied().unwrap_or(0))) })
+                                .on_hover_text(if locale == Locale::Portuguese { format!("Encerra este processo e todos os {} descendentes — total {}", n - 1, fmt_bytes(self.subtree.get(&p.pid).copied().unwrap_or(0), locale)) } else { format!("Terminates this process and all {} descendants — total {}", n - 1, fmt_bytes(self.subtree.get(&p.pid).copied().unwrap_or(0), locale)) })
                                 .clicked()
                         {
                             kill = Some((p.pid, true));
@@ -5295,14 +5288,14 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         ui.label(RichText::new(locale.text("deste processo:", "this process:")).weak().size(11.5));
-                        ui.label(RichText::new(fmt_bytes(p.working_set)).strong());
+                        ui.label(RichText::new(fmt_bytes(p.working_set, locale)).strong());
                         ui.label(
                             RichText::new(format!(
                                 "({} {} · {} {})",
                                 locale.text("privada", "private"),
                                 private_memory_text(&p, locale),
                                 MemMetric::Commit.label_for(locale),
-                                fmt_bytes(p.commit)
+                                fmt_bytes(p.commit, locale)
                             ))
                             .weak()
                             .size(11.5),
@@ -5312,7 +5305,7 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             ui.label(RichText::new(locale.text("com os filhos:", "with children:")).weak().size(11.5));
-                            ui.label(RichText::new(fmt_bytes(sub)).strong().color(Color32::from_rgb(230, 190, 80)));
+                            ui.label(RichText::new(fmt_bytes(sub, locale)).strong().color(Color32::from_rgb(230, 190, 80)));
                             ui.label(RichText::new(format!("{} {n} {}", locale.text("em", "in"), locale.text("processos", "processes"))).weak().size(11.5))
                                 .on_hover_text(locale.text("É este o número que a coluna RAM mostra na visão de árvore — a soma da subárvore, não o consumo deste processo.", "This is the number shown in the RAM tree column — the subtree sum, not this process's own usage."));
                         });
@@ -5322,7 +5315,7 @@ impl App {
 
                 #[cfg(target_os = "linux")]
                 { ui.label(RichText::new("GPU").weak());
-                  let vram=self.sys.gpu_linux.memory_by_pid.get(&p.pid).map(|m|fmt_bytes(*m)).unwrap_or_else(||locale.text("indisponível", "unavailable").into());
+                  let vram=self.sys.gpu_linux.memory_by_pid.get(&p.pid).map(|m|fmt_bytes(*m, locale)).unwrap_or_else(||locale.text("indisponível", "unavailable").into());
                   let load=self.sys.gpu_linux.by_pid.get(&p.pid).map(|n|format!("{n:.1}%")).unwrap_or_else(||locale.text("indisponível", "unavailable").into());
                   ui.label(format!("{}: {load} · {}: {vram}", locale.text("Uso", "Usage"), locale.text("memória de GPU", "GPU memory"))); ui.end_row(); }
                 ui.label(RichText::new(locale.text("Execução", "Execution")).weak());
@@ -5371,9 +5364,9 @@ impl App {
         let uss: u64 = measured.iter().map(|m| m.0).sum();
         let pss: u64 = measured.iter().map(|m| m.1).sum();
         if self.cfg.locale == Locale::Portuguese {
-            format!("Processos: {} de RAM · {} privados · leitura de {}/{} processos.\nRAM divide a memória compartilhada; privado conta apenas páginas exclusivas. Leituras ausentes não entram nas somas. A RAM global também inclui o kernel e outras alocações.", fmt_gb(pss), fmt_gb(uss), measured.len(), self.procs.len())
+            format!("Processos: {} de RAM · {} privados · leitura de {}/{} processos.\nRAM divide a memória compartilhada; privado conta apenas páginas exclusivas. Leituras ausentes não entram nas somas. A RAM global também inclui o kernel e outras alocações.", fmt_gb(pss, self.cfg.locale), fmt_gb(uss, self.cfg.locale), measured.len(), self.procs.len())
         } else {
-            format!("Processes: {} RAM · {} private · readings for {}/{} processes.\nRAM splits shared memory; private counts exclusive pages only. Missing readings are excluded from sums. Global RAM also includes the kernel and other allocations.", fmt_gb(pss), fmt_gb(uss), measured.len(), self.procs.len())
+            format!("Processes: {} RAM · {} private · readings for {}/{} processes.\nRAM splits shared memory; private counts exclusive pages only. Missing readings are excluded from sums. Global RAM also includes the kernel and other allocations.", fmt_gb(pss, self.cfg.locale), fmt_gb(uss, self.cfg.locale), measured.len(), self.procs.len())
         }
     }
 
@@ -5397,7 +5390,7 @@ impl App {
             // arquivo em RAM e zram, então eles vão nomeados na própria linha.
             let mut parts = vec![format!(
                 "{} {}",
-                fmt_gb(b.private),
+                fmt_gb(b.private, locale),
                 locale.text("processos", "processes")
             )];
             for (kind, bytes) in b.parts() {
@@ -5408,31 +5401,31 @@ impl App {
                         SysRow::LinuxKernel => locale.text("kernel", "kernel"),
                         _ => kind.label_for(locale),
                     };
-                    parts.push(format!("{} {short}", fmt_gb(bytes)));
+                    parts.push(format!("{} {short}", fmt_gb(bytes, locale)));
                 }
             }
             if b.shared_and_cache > 0 {
                 parts.push(format!(
                     "{} {}",
-                    fmt_gb(b.shared_and_cache),
+                    fmt_gb(b.shared_and_cache, locale),
                     locale.text("resto", "other")
                 ));
             }
-            format!("RAM {} = {}", fmt_gb(b.used), parts.join(" + "))
+            format!("RAM {} = {}", fmt_gb(b.used, locale), parts.join(" + "))
         } else if b.shared_and_cache > 0 {
             format!(
                 "RAM {}: {} {} + {} {}",
-                fmt_gb(b.used),
-                fmt_gb(measured),
+                fmt_gb(b.used, locale),
+                fmt_gb(measured, locale),
                 locale.text("medidos", "measured"),
-                fmt_gb(b.shared_and_cache),
+                fmt_gb(b.shared_and_cache, locale),
                 locale.text("por diferença", "by difference")
             )
         } else {
             format!(
                 "RAM {}: {} {}",
-                fmt_gb(b.used),
-                fmt_gb(measured.min(b.used)),
+                fmt_gb(b.used, locale),
+                fmt_gb(measured.min(b.used), locale),
                 locale.text("medidos", "measured")
             )
         };
@@ -5443,14 +5436,14 @@ impl App {
                 "Composition of RAM in use, always in private memory, the only basis that does not count the same physical page twice:"
             ),
             locale.text("Processos (privado)", "Processes (private)"),
-            fmt_bytes_short(b.private)
+            fmt_bytes_short(b.private, locale)
         );
         if b.kernel_ok {
             for (kind, bytes) in b.parts() {
                 tip.push_str(&format!(
                     "{}  {}\n",
                     kind.label_for(locale),
-                    fmt_bytes_short(bytes)
+                    fmt_bytes_short(bytes, locale)
                 ));
             }
         } else {
@@ -5462,7 +5455,7 @@ impl App {
         tip.push_str(&format!(
             "{}  {}\n",
             SysRow::SharedAndCache.label_for(locale),
-            fmt_bytes_short(b.shared_and_cache)
+            fmt_bytes_short(b.shared_and_cache, locale)
         ));
         #[cfg(target_os = "linux")]
         {
@@ -5483,7 +5476,7 @@ impl App {
                 locale.text("\nA coluna RAM está em", "\nThe RAM column uses"),
                 self.cfg.mem_metric.label_for(locale).to_lowercase(),
                 locale.text("e soma", "and sums"),
-                fmt_bytes_short(shown),
+                fmt_bytes_short(shown, locale),
                 locale.text(
                     ": acima do privado porque cada página compartilhada conta em todo processo que a mapeia.",
                     ": above private memory because each shared page counts in every process that maps it."
@@ -5542,7 +5535,6 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        set_number_locale(self.cfg.locale);
         let locale = self.cfg.locale;
         self.ingest(ctx);
         #[cfg(target_os = "linux")]
@@ -6385,10 +6377,10 @@ impl App {
                 (Some(l), false) => format!(
                     "{} {} · {ncpu} {}",
                     locale.text("carga", "load"),
-                    pt_num(l as f64, 2),
+                    fmt_num(l as f64, 2, locale),
                     locale.text("núcleos", "threads")
                 ),
-                (Some(l), true) => format!("{} {}", locale.text("carga", "load"), pt_num(l as f64, 2)),
+                (Some(l), true) => format!("{} {}", locale.text("carga", "load"), fmt_num(l as f64, 2, locale)),
                 (None, _) => format!("{ncpu} {}", locale.text("núcleos", "threads")),
             };
             let mut cpu_tip = match (self.sys.load1, self.sys.load5, self.sys.load15) {
@@ -6404,7 +6396,7 @@ impl App {
                 cpu_tip.push_str("\n\n");
                 cpu_tip.push_str(&s.explain(locale));
             }
-            Self::resource_card(ui, w, "CPU", cpu_pct, cpu_color, &self.hist_cpu, &cpu_tip, |ui| {
+            Self::resource_card(ui, w, "CPU", cpu_pct, cpu_color, &self.hist_cpu, &cpu_tip, locale, |ui| {
                 Self::temp_label(ui, cpu_temp);
                 ui.label(RichText::new(cpu_sub).color(if press.load_hot() { Color32::from_rgb(255, 171, 145) } else { MUTED }).size(11.5));
                 if let Some((chip, tip)) = unlisted {
@@ -6418,21 +6410,21 @@ impl App {
             let ram_pct = Some(used as f32 / total as f32 * 100.0);
             let ram_temp = self.ram_temp();
             let ram_sub = if self.mem.swap_total > 0 {
-                format!("{} / {} · swap {}", fmt_gb(used), fmt_gb(total), fmt_gb(self.mem.swap_used))
+                format!("{} / {} · swap {}", fmt_gb(used, locale), fmt_gb(total, locale), fmt_gb(self.mem.swap_used, locale))
             } else {
-                format!("{} / {}", fmt_gb(used), fmt_gb(total))
+                format!("{} / {}", fmt_gb(used, locale), fmt_gb(total, locale))
             };
             let ram_color = if press.swap_hot() { Color32::from_rgb(255, 150, 90) } else { C_RAM };
             let ram_tip = if self.mem.swap_total > 0 {
                 if locale == Locale::Portuguese {
-                    format!("RAM física em uso.\nSwap: {} / {}.", fmt_gb(self.mem.swap_used), fmt_gb(self.mem.swap_total))
+                    format!("RAM física em uso.\nSwap: {} / {}.", fmt_gb(self.mem.swap_used, locale), fmt_gb(self.mem.swap_total, locale))
                 } else {
-                    format!("Physical RAM in use.\nSwap: {} / {}.", fmt_gb(self.mem.swap_used), fmt_gb(self.mem.swap_total))
+                    format!("Physical RAM in use.\nSwap: {} / {}.", fmt_gb(self.mem.swap_used, locale), fmt_gb(self.mem.swap_total, locale))
                 }
             } else {
                 locale.text("RAM física em uso", "Physical RAM in use").into()
             };
-            Self::resource_card(ui, w, self.cfg.locale.text("Memória", "Memory"), ram_pct, ram_color, &self.hist_ram, &ram_tip, |ui| {
+            Self::resource_card(ui, w, self.cfg.locale.text("Memória", "Memory"), ram_pct, ram_color, &self.hist_ram, &ram_tip, locale, |ui| {
                 Self::temp_label(ui, ram_temp);
                 ui.label(RichText::new(ram_sub).color(if press.swap_hot() { Color32::from_rgb(255, 171, 145) } else { MUTED }).size(11.5));
             });
@@ -6447,7 +6439,7 @@ impl App {
                     if let Some(f) = g.fan_pct {
                         tip.push_str(&format!("\n{}: {f}%", locale.text("Cooler", "Fan")));
                     }
-                    let vram = if g.mem_total > 0 { format!("{} / {}", fmt_gb(g.mem_used), fmt_gb(g.mem_total)) } else { String::new() };
+                    let vram = if g.mem_total > 0 { format!("{} / {}", fmt_gb(g.mem_used, locale), fmt_gb(g.mem_total, locale)) } else { String::new() };
                     let t = match g.temp_c {
                         Some(t) => Temp::C(t),
                         None => Temp::Missing(locale.text("O driver não reportou temperatura desta GPU.", "The driver did not report a temperature for this GPU.").into()),
@@ -6468,7 +6460,7 @@ impl App {
             #[cfg(target_os = "linux")]
             let mut gpu_index = self.gpu_index;
             let gpu_name = gpu.as_ref().map(|g| g.name.clone()).unwrap_or_default();
-            Self::resource_card(ui, w, "GPU", gpu_pct, C_GPU, &self.hist_gpu, &gpu_tip, |ui| {
+            Self::resource_card(ui, w, "GPU", gpu_pct, C_GPU, &self.hist_gpu, &gpu_tip, locale, |ui| {
                 Self::temp_label(ui, gpu_temp);
                 #[cfg(target_os = "linux")]
                 if cards.len() > 1 {
@@ -6497,9 +6489,9 @@ impl App {
             }
 
             let disk_pct = self.sys.disk_pct;
-            let disk_sub = self.sys.disk_bps.filter(|bps| *bps >= 1024.0).map(fmt_bps).unwrap_or_else(|| self.cfg.locale.text("parado", "idle").into());
+            let disk_sub = self.sys.disk_bps.filter(|bps| *bps >= 1024.0).map(|bps| fmt_bps(bps, locale)).unwrap_or_else(|| self.cfg.locale.text("parado", "idle").into());
             let disk_tip = if disk_pct.is_some() { disk_usage_tip(self.cfg.locale) } else { self.cfg.locale.text("Contador de disco indisponível neste host.", "Disk counter is unavailable on this host.") };
-            Self::resource_card(ui, w, self.cfg.locale.text("Disco", "Disk"), disk_pct, C_DISK, &self.hist_disk, disk_tip, |ui| {
+            Self::resource_card(ui, w, self.cfg.locale.text("Disco", "Disk"), disk_pct, C_DISK, &self.hist_disk, disk_tip, locale, |ui| {
                 ui.label(RichText::new(disk_sub).color(MUTED).size(11.5));
             });
         });
@@ -6534,6 +6526,7 @@ impl App {
         color: Color32,
         hist: &VecDeque<f32>,
         tip: &str,
+        locale: Locale,
         sub: impl FnOnce(&mut egui::Ui),
     ) {
         let inner_w = w - 2.0 * CARD_PAD;
@@ -6550,7 +6543,7 @@ impl App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| match pct {
                             Some(p) => {
                                 ui.label(
-                                    RichText::new(Self::fmt_pct(p))
+                                    RichText::new(Self::fmt_pct(p, locale))
                                         .size(20.0)
                                         .strong()
                                         .color(color),
@@ -6653,7 +6646,7 @@ impl App {
                 let (t, n) = totals.get(&c).copied().unwrap_or((0, 0));
                 let on = self.cat_enabled.contains(&c);
                 let col = c.color();
-            let text = RichText::new(format!("● {}  {}", c.label_for(locale), fmt_bytes_short(t)))
+            let text = RichText::new(format!("● {}  {}", c.label_for(locale), fmt_bytes_short(t, locale)))
                     .color(if on { col } else { MUTED })
                     .size(12.0);
                 let btn = egui::Button::new(text)
@@ -6718,7 +6711,7 @@ impl App {
                 let text = RichText::new(format!(
                     "{}  {}",
                     locale.text("▣ Fora de processo", "▣ Not a process"),
-                    fmt_bytes_short(sys_total)
+                    fmt_bytes_short(sys_total, locale)
                 ))
                     .color(if on { col } else { MUTED })
                     .size(12.0);
@@ -6882,7 +6875,7 @@ impl App {
             format!(
                 "{} {apps} · {}",
                 locale.text("Matar sobras", "Kill leftovers"),
-                fmt_bytes_short(ram)
+                fmt_bytes_short(ram, locale)
             )
         };
         let b = if apps == 0 {
@@ -6946,7 +6939,7 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(&r.label).strong());
-                                    ui.label(crate::kit::muted(&fmt_bytes_short(r.ram)));
+                                    ui.label(crate::kit::muted(&fmt_bytes_short(r.ram, locale)));
                                     if r.kill.len() > 1 {
                                         ui.label(crate::kit::muted(&format!("· {} {}", r.kill.len(), locale.text("processos", "processes"))));
                                     }
@@ -6964,9 +6957,9 @@ impl App {
                 ui.horizontal(|ui| {
                     let n = pids.len();
                     let label = if locale == Locale::English {
-                        format!("Kill {apps} · {n} process{} · {}", if n == 1 { "" } else { "es" }, fmt_bytes(ram))
+                        format!("Kill {apps} · {n} process{} · {}", if n == 1 { "" } else { "es" }, fmt_bytes(ram, locale))
                     } else {
-                        format!("Matar {apps} · {n} processo{} · {}", if n == 1 { "" } else { "s" }, fmt_bytes(ram))
+                        format!("Matar {apps} · {n} processo{} · {}", if n == 1 { "" } else { "s" }, fmt_bytes(ram, locale))
                     };
                     if ui.add_enabled(!pids.is_empty(), crate::kit::danger(&label)).clicked() {
                         kill = true;
@@ -7223,11 +7216,11 @@ struct NameShare {
 }
 
 impl NameShare {
-    fn label(&self) -> String {
+    fn label(&self, locale: Locale) -> String {
         if self.count > 1 {
-            format!("{} ×{} {}", self.name, self.count, App::fmt_pct(self.pct))
+            format!("{} ×{} {}", self.name, self.count, App::fmt_pct(self.pct, locale))
         } else {
-            format!("{} {}", self.name, App::fmt_pct(self.pct))
+            format!("{} {}", self.name, App::fmt_pct(self.pct, locale))
         }
     }
 }
@@ -7266,14 +7259,14 @@ impl CpuGap {
             .iter()
             .filter(|b| b.pct >= 0.5)
             .take(3)
-            .map(|b| format!("{} {}", locale.text("novo:", "new:"), b.label()))
+            .map(|b| format!("{} {}", locale.text("novo:", "new:"), b.label(locale)))
             .collect();
         let kids: Vec<String> = self
             .parents
             .iter()
             .filter(|p| p.pct >= 0.5)
             .take(3)
-            .map(NameShare::label)
+            .map(|p| p.label(locale))
             .collect();
         if !kids.is_empty() {
             parts.push(format!(
@@ -7307,7 +7300,7 @@ impl CpuGap {
                 "\n\nWho reaped the short-lived processes (the kernel credits the child to the parent):",
             ));
             for p in self.parents.iter().take(8) {
-                t.push_str(&format!("\n  {}", p.label()));
+                t.push_str(&format!("\n  {}", p.label(locale)));
             }
         }
         if !self.born.is_empty() {
@@ -7316,7 +7309,7 @@ impl CpuGap {
                 "\n\nStarted while the order was frozen (they get a row when the pointer leaves the table):",
             ));
             for b in self.born.iter().take(8) {
-                t.push_str(&format!("\n  {}", b.label()));
+                t.push_str(&format!("\n  {}", b.label(locale)));
             }
         }
         t
@@ -7353,7 +7346,7 @@ impl CpuSplit {
             format!(
                 "{} {}",
                 locale.text("fora da lista", "not listed"),
-                App::fmt_pct(u)
+                App::fmt_pct(u, locale)
             ),
             self.explain(locale),
         ))
@@ -7366,26 +7359,26 @@ impl CpuSplit {
         let mut t = if locale == Locale::Portuguese {
             format!(
                 "Na lista agora: {} (soma de todos os processos, mesmo os que arredondam pra 0,0%).\nFora da lista: {}",
-                App::fmt_pct(self.listed),
-                App::fmt_pct(u),
+                App::fmt_pct(self.listed, locale),
+                App::fmt_pct(u, locale),
             )
         } else {
             format!(
                 "Listed now: {} (sum of all processes, including those rounded to 0.0%).\nNot listed: {}",
-                App::fmt_pct(self.listed),
-                App::fmt_pct(u),
+                App::fmt_pct(self.listed, locale),
+                App::fmt_pct(u, locale),
             )
         };
         if kids >= 0.05 {
             if locale == Locale::Portuguese {
                 t.push_str(&format!(
                     "\n  · {} em processos que nasceram e morreram entre duas amostras (rg, git, cc, shells). O pai mostra isso como “+filhos” na coluna CPU.",
-                    App::fmt_pct(kids)
+                    App::fmt_pct(kids, locale)
                 ));
             } else {
                 t.push_str(&format!(
                     "\n  · {} in processes that started and exited between two samples (rg, git, cc, shells). The parent shows this as “+children” in the CPU column.",
-                    App::fmt_pct(kids)
+                    App::fmt_pct(kids, locale)
                 ));
             }
         }
@@ -7393,12 +7386,12 @@ impl CpuSplit {
             if locale == Locale::Portuguese {
                 t.push_str(&format!(
                     "\n  · {} em interrupções, trabalho do kernel sem PID e processos curtos ainda sem pai que os recolhesse.",
-                    App::fmt_pct(rest)
+                    App::fmt_pct(rest, locale)
                 ));
             } else {
                 t.push_str(&format!(
                     "\n  · {} in interrupts, kernel work without a PID, and short-lived processes whose parent has not reaped them yet.",
-                    App::fmt_pct(rest)
+                    App::fmt_pct(rest, locale)
                 ));
             }
         }
@@ -7411,175 +7404,6 @@ impl CpuSplit {
 }
 
 // ---------- util ----------
-
-pub(crate) fn setup_fonts(ctx: &egui::Context) {
-    use egui::{FontData, FontDefinitions, FontFamily};
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    let fonts_dir = format!("{windir}\\Fonts\\");
-    let mut defs = FontDefinitions::default();
-    // Segoe UI como fonte principal (visual nativo do Windows, acentos completos)
-    if let Ok(bytes) = std::fs::read(format!("{fonts_dir}segoeui.ttf")) {
-        defs.font_data.insert(
-            "segoeui".into(),
-            std::sync::Arc::new(FontData::from_owned(bytes)),
-        );
-        defs.families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "segoeui".into());
-    }
-    // Segoe UI Symbol: ● ▶ ▼ ⏸ e afins, como fallback
-    if let Ok(bytes) = std::fs::read(format!("{fonts_dir}seguisym.ttf")) {
-        defs.font_data.insert(
-            "seguisym".into(),
-            std::sync::Arc::new(FontData::from_owned(bytes)),
-        );
-        defs.families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .push("seguisym".into());
-        defs.families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .push("seguisym".into());
-    }
-    // Consolas para monospace (comandos/caminhos)
-    if let Ok(bytes) = std::fs::read(format!("{fonts_dir}consola.ttf")) {
-        defs.font_data.insert(
-            "consolas".into(),
-            std::sync::Arc::new(FontData::from_owned(bytes)),
-        );
-        defs.families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .insert(0, "consolas".into());
-    }
-    // Linux: Adwaita Sans/Mono (a fonte do GNOME, que o Omarchy traz) no lugar da
-    // Ubuntu-Light embutida no egui. Sem elas, fica o padrão.
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(bytes) = std::fs::read("/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf") {
-            defs.font_data.insert(
-                "adwaita".into(),
-                std::sync::Arc::new(FontData::from_owned(bytes)),
-            );
-            defs.families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "adwaita".into());
-        }
-        if let Ok(bytes) = std::fs::read("/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf") {
-            defs.font_data.insert(
-                "adwaitamono".into(),
-                std::sync::Arc::new(FontData::from_owned(bytes)),
-            );
-            defs.families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .insert(0, "adwaitamono".into());
-        }
-    }
-    ctx.set_fonts(defs);
-}
-
-/// Paleta: os cinzas neutros do libadwaita escuro (janela 1e1e1e, barra lateral 242424,
-/// card 2b2b2b) e o azul do GNOME como acento. As cores de categoria e o "calor" da RAM
-/// são semânticas e ficam de fora do acento.
-pub const BG: Color32 = Color32::from_rgb(30, 30, 30);
-pub const PANEL: Color32 = Color32::from_rgb(36, 36, 36);
-pub const SURFACE: Color32 = Color32::from_rgb(43, 43, 43);
-pub const SURFACE_HI: Color32 = Color32::from_rgb(54, 54, 54);
-pub const LINE: Color32 = Color32::from_rgb(51, 51, 51);
-pub const TEXT: Color32 = Color32::from_rgb(245, 245, 245);
-pub const MUTED: Color32 = Color32::from_rgb(154, 154, 154);
-pub const ACCENT: Color32 = Color32::from_rgb(53, 132, 228);
-pub const ACCENT_BG: Color32 = Color32::from_rgb(45, 62, 84);
-pub const ACCENT_FG: Color32 = Color32::from_rgb(120, 174, 237);
-/// Verde "segurando" / laranja "rampa" do ESTABILIZAR — portados do TempHUD pra manter a
-/// mesma leitura de estado entre os dois apps.
-const THERM_STAB_BG: Color32 = Color32::from_rgb(10, 61, 50);
-const THERM_STAB_FG: Color32 = Color32::from_rgb(105, 240, 174);
-const THERM_WARN_BG: Color32 = Color32::from_rgb(74, 28, 11);
-const THERM_WARN_FG: Color32 = Color32::from_rgb(255, 171, 145);
-
-fn setup_style(ctx: &egui::Context) {
-    setup_fonts(ctx);
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = SURFACE;
-    v.extreme_bg_color = BG;
-    v.faint_bg_color = Color32::from_rgb(38, 38, 38);
-    v.code_bg_color = SURFACE;
-    v.override_text_color = Some(TEXT);
-    v.hyperlink_color = ACCENT;
-    v.window_stroke = egui::Stroke::new(1.0_f32, LINE);
-    v.window_corner_radius = 8.0.into();
-    v.menu_corner_radius = 6.0.into();
-    v.selection.bg_fill = ACCENT_BG;
-    v.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
-    v.widgets.noninteractive.bg_fill = PANEL;
-    v.widgets.noninteractive.weak_bg_fill = PANEL;
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
-    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
-    v.widgets.inactive.bg_fill = SURFACE_HI;
-    v.widgets.inactive.weak_bg_fill = SURFACE_HI;
-    v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(215, 215, 215));
-    v.widgets.hovered.bg_fill = SURFACE_HI;
-    v.widgets.hovered.weak_bg_fill = SURFACE_HI;
-    v.widgets.hovered.bg_fill = Color32::from_rgb(64, 64, 64);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(64, 64, 64);
-    v.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
-    v.widgets.active.bg_fill = ACCENT_BG;
-    v.widgets.active.weak_bg_fill = ACCENT_BG;
-    v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
-    v.widgets.open.bg_fill = SURFACE_HI;
-    v.widgets.open.weak_bg_fill = SURFACE_HI;
-    for w in [
-        &mut v.widgets.noninteractive,
-        &mut v.widgets.inactive,
-        &mut v.widgets.hovered,
-        &mut v.widgets.active,
-        &mut v.widgets.open,
-    ] {
-        w.corner_radius = 8.0.into();
-    }
-    v.striped = false;
-    ctx.set_visuals(v);
-    ctx.style_mut(|s| {
-        use egui::{FontFamily, FontId, TextStyle};
-        s.text_styles
-            .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
-        s.text_styles.insert(
-            TextStyle::Button,
-            FontId::new(13.0, FontFamily::Proportional),
-        );
-        s.text_styles.insert(
-            TextStyle::Small,
-            FontId::new(11.5, FontFamily::Proportional),
-        );
-        s.text_styles.insert(
-            TextStyle::Monospace,
-            FontId::new(12.0, FontFamily::Monospace),
-        );
-        s.text_styles.insert(
-            TextStyle::Heading,
-            FontId::new(17.0, FontFamily::Proportional),
-        );
-        s.spacing.item_spacing = egui::vec2(8.0, 4.0);
-        s.spacing.button_padding = egui::vec2(10.0, 4.0);
-        s.spacing.menu_margin = egui::Margin::same(8);
-        s.interaction.selectable_labels = false;
-        s.interaction.tooltip_delay = 0.35;
-        // O RamDog é um painel de dados, não uma cena animada. A animação padrão
-        // do egui agenda vários quadros extras em cada hover/scrollbar; no Linux com
-        // OpenGL isso transforma um movimento curto do mouse em uma rajada de GPU.
-        // Transições instantâneas preservam a interação e pintam só o quadro útil.
-        s.animation_time = 0.0;
-    });
-}
 
 /// Número tabular (Consolas) — colunas numéricas alinham dígito a dígito.
 fn num(text: impl Into<String>) -> RichText {
@@ -7677,18 +7501,6 @@ fn cmd_args(p: &ProcInfo, locale: Locale) -> String {
         .unwrap_or_else(|| p.exe_path.clone())
 }
 
-/// Bytes/s de disco, mesma régua de grandeza que `fmt_bytes` mas com sufixo /s.
-pub fn fmt_bps(bps: f64) -> String {
-    let b = bps.max(0.0) as u64;
-    if b >= GB {
-        format!("{} GB/s", pt_num(b as f64 / GB as f64, 2))
-    } else if b >= MB {
-        format!("{} MB/s", pt_num(b as f64 / MB as f64, 1))
-    } else {
-        format!("{} KB/s", pt_num(b as f64 / 1024.0, 0))
-    }
-}
-
 /// Compositor / shell do desktop: raiz de tudo que o usuário abriu pelo menu ou atalho.
 fn is_desktop_shell(name_lower: &str) -> bool {
     matches!(
@@ -7723,105 +7535,6 @@ fn pid_still_same(pid: u32, _created: i64) -> bool {
     }
 }
 
-pub fn fmt_bytes(b: u64) -> String {
-    if b >= GB {
-        format!("{} GB", pt_num(b as f64 / GB as f64, 2))
-    } else {
-        format!("{} MB", pt_num(b as f64 / MB as f64, 1))
-    }
-}
-
-pub fn fmt_bytes_short(b: u64) -> String {
-    if b >= GB {
-        format!("{} GB", pt_num(b as f64 / GB as f64, 1))
-    } else {
-        format!("{} MB", pt_num(b as f64 / MB as f64, 0))
-    }
-}
-
-fn fmt_gb(b: u64) -> String {
-    format!("{} GB", pt_num(b as f64 / GB as f64, 1))
-}
-
-/// Separadores dos números seguem o idioma da interface. `fmt_bytes` é chamado em dezenas
-/// de lugares sem acesso ao `Config`; `update()` grava o idioma aqui a cada quadro.
-static ENGLISH_NUMBERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn set_number_locale(locale: Locale) {
-    ENGLISH_NUMBERS.store(locale == Locale::English, Ordering::Relaxed);
-}
-
-pub(crate) fn english_numbers() -> bool {
-    ENGLISH_NUMBERS.load(Ordering::Relaxed)
-}
-
-/// Formata número no padrão do idioma: pt-BR (1.234,5) ou inglês (1,234.5).
-fn pt_num(v: f64, decimals: usize) -> String {
-    format_num(v, decimals, ENGLISH_NUMBERS.load(Ordering::Relaxed))
-}
-
-fn format_num(v: f64, decimals: usize, english: bool) -> String {
-    let (group, point) = if english { (',', '.') } else { ('.', ',') };
-    let s = format!("{:.*}", decimals, v);
-    let (int, frac) = match s.split_once('.') {
-        Some((i, f)) => (i.to_string(), Some(f.to_string())),
-        None => (s, None),
-    };
-    let mut out = String::new();
-    let digits: Vec<char> = int.chars().collect();
-    for (i, c) in digits.iter().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(group);
-        }
-        out.push(*c);
-    }
-    if let Some(f) = frac {
-        out.push(point);
-        out.push_str(&f);
-    }
-    out
-}
-
-pub fn fmt_age(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}min", secs / 60)
-    } else if secs < 86400 {
-        format!("{}h {}min", secs / 3600, (secs % 3600) / 60)
-    } else {
-        format!("{}d {}h", secs / 86400, (secs % 86400) / 3600)
-    }
-}
-
-pub fn open_url(url: &str) {
-    #[cfg(windows)]
-    let _ = std::process::Command::new("cmd")
-        .args(["/c", "start", "", url])
-        .spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-}
-
-fn open_in_explorer(path: &str) {
-    #[cfg(windows)]
-    let _ = std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{path}"))
-        .spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open")
-        .args(["-R", path])
-        .spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(dir) = std::path::Path::new(path).parent() {
-            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
-        }
-    }
-}
-
 fn metric_available(metric: MemMetric, p: &ProcInfo) -> bool {
     #[cfg(target_os = "linux")]
     if matches!(metric, MemMetric::Proportional) {
@@ -7833,7 +7546,7 @@ fn metric_available(metric: MemMetric, p: &ProcInfo) -> bool {
 
 fn private_memory_text(p: &ProcInfo, locale: Locale) -> String {
     if metric_available(MemMetric::Private, p) {
-        fmt_bytes(p.private_ws)
+        fmt_bytes(p.private_ws, locale)
     } else {
         locale.text("indisponível", "unavailable").to_string()
     }
@@ -7881,24 +7594,11 @@ fn sensor_label(name: &str, locale: Locale) -> &str {
     }
 }
 
-fn aggregate_memory_text(bytes: u64, complete: bool) -> String {
+fn aggregate_memory_text(bytes: u64, complete: bool, locale: Locale) -> String {
     if complete {
-        fmt_bytes(bytes)
+        fmt_bytes(bytes, locale)
     } else {
-        format!("≥ {}", fmt_bytes(bytes))
-    }
-}
-
-#[cfg(test)]
-mod number_tests {
-    use super::format_num;
-
-    #[test]
-    fn numbers_follow_the_interface_language() {
-        assert_eq!(format_num(1234.5, 1, false), "1.234,5");
-        assert_eq!(format_num(1234.5, 1, true), "1,234.5");
-        assert_eq!(format_num(15.84, 1, true), "15.8");
-        assert_eq!(format_num(999.0, 0, true), "999");
+        format!("≥ {}", fmt_bytes(bytes, locale))
     }
 }
 

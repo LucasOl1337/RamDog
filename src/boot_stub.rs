@@ -1,14 +1,9 @@
 //! Partida (tudo que sobe com o PC) é Windows. No Linux/macOS a aba existe e explica.
 
 use crate::config::Config;
+use crate::kit::AddonAction;
 use crate::procs::ProcInfo;
 use crate::usage;
-
-pub enum BootOut {
-    Toast(String, bool),
-    Kill(Vec<u32>),
-    SaveCfg,
-}
 
 pub struct Boot;
 
@@ -25,7 +20,7 @@ impl Boot {
         _is_admin: bool,
         cfg: &mut Config,
         _tracker: &usage::Tracker,
-    ) -> Vec<BootOut> {
+    ) -> Vec<AddonAction> {
         ui.add_space(16.0);
         ui.label(cfg.locale.text(
             "Ao ligar lista o que o Windows dispara no boot e no logon.",

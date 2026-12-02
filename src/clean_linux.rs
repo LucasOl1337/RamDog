@@ -12,16 +12,11 @@ use std::path::{Path, PathBuf};
 
 use egui::{Color32, RichText};
 
-use crate::app::{fmt_bytes, fmt_bytes_short, ACCENT, LINE, MUTED, SURFACE};
 use crate::config::Locale;
 use crate::identity;
+use crate::kit::{fmt_bytes, fmt_bytes_short, AddonAction, ACCENT, BG, LINE, MUTED, SURFACE};
 use crate::linux::{self, Job};
 use crate::procs::ProcInfo;
-
-pub enum CleanOut {
-    Toast(String, bool),
-    Kill(Vec<u32>),
-}
 
 /// Leitura de `/proc/meminfo`, em bytes.
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -519,9 +514,9 @@ fn done_msg(name: &str, freed: u64, removed: u64, failed: u64) -> String {
 
 fn done_msg_for(name: &str, freed: u64, removed: u64, failed: u64, locale: Locale) -> String {
     let mut s = if locale == Locale::Portuguese {
-        format!("{name}: {} liberados, {removed} itens", fmt_bytes(freed))
+        format!("{name}: {} liberados, {removed} itens", fmt_bytes(freed, locale))
     } else {
-        format!("{name}: {} freed, {removed} items", fmt_bytes(freed))
+        format!("{name}: {} freed, {removed} items", fmt_bytes(freed, locale))
     };
     if failed > 0 {
         let failed_text = if locale == Locale::Portuguese {
@@ -554,8 +549,8 @@ pub fn helper(op: &str) -> Result<(), String> {
             let after = meminfo();
             format!(
                 "cache do kernel solto: {} → {} livres",
-                fmt_bytes(before.free),
-                fmt_bytes(after.free)
+                fmt_bytes(before.free, Locale::Portuguese),
+                fmt_bytes(after.free, Locale::Portuguese)
             )
         }
         "paccache" => {
@@ -566,7 +561,7 @@ pub fn helper(op: &str) -> Result<(), String> {
             let _ = (a, b);
             format!(
                 "cache do pacman: {} liberados",
-                fmt_bytes(before.saturating_sub(after))
+                fmt_bytes(before.saturating_sub(after), Locale::Portuguese)
             )
         }
         "journal" => {
@@ -575,7 +570,7 @@ pub fn helper(op: &str) -> Result<(), String> {
             let after = journal_bytes().unwrap_or(0);
             format!(
                 "journal: {} liberados",
-                fmt_bytes(before.saturating_sub(after))
+                fmt_bytes(before.saturating_sub(after), Locale::Portuguese)
             )
         }
         "coredump" => {
@@ -590,7 +585,10 @@ pub fn helper(op: &str) -> Result<(), String> {
                     n += 1;
                 }
             }
-            format!("coredumps: {} liberados, {n} arquivos", fmt_bytes(freed))
+            format!(
+                "coredumps: {} liberados, {n} arquivos",
+                fmt_bytes(freed, Locale::Portuguese)
+            )
         }
         "orphans" => {
             let orphans = orphan_packages();
@@ -681,7 +679,7 @@ impl Clean {
         _mem: &dyn Fn(&ProcInfo) -> u64,
         locked: &dyn Fn(&ProcInfo) -> bool,
         locale: Locale,
-    ) -> Vec<CleanOut> {
+    ) -> Vec<AddonAction> {
         let mut out = Vec::new();
         self.scan.poll();
         if self.action.poll() {
@@ -705,7 +703,7 @@ impl Clean {
             self.scan.start(scan);
         }
         if let Some((msg, err)) = self.last_result.take() {
-            out.push(CleanOut::Toast(msg, err));
+            out.push(AddonAction::Toast(msg, err));
         }
 
         crate::kit::intro(ui, locale.text("Cache do kernel, zombies e o que está ocupando disco sem precisar. Nada aqui é apagado sem um clique de confirmação. Apps abertos sem uso ficam em Apps parados.", "Kernel cache, zombies, and disk space you do not need. Nothing is deleted without a confirmation click. Unused open apps are under Idle apps."));
@@ -761,7 +759,7 @@ impl Clean {
                 ui.label(
                     RichText::new(format!(
                         "{} {}",
-                        fmt_bytes(used),
+                        fmt_bytes(used, locale),
                         locale.text("em uso", "in use")
                     ))
                     .color(ACCENT)
@@ -770,22 +768,22 @@ impl Clean {
                 ui.label(RichText::new("·").color(MUTED));
                 ui.label(format!(
                     "{} {}",
-                    fmt_bytes(drop),
+                    fmt_bytes(drop, locale),
                     locale.text("de cache do kernel", "kernel cache")
                 ));
                 ui.label(RichText::new("·").color(MUTED));
                 ui.label(format!(
                     "{} {} {}",
-                    fmt_bytes(m.available),
+                    fmt_bytes(m.available, locale),
                     locale.text("disponíveis de", "available of"),
-                    fmt_bytes(m.total)
+                    fmt_bytes(m.total, locale)
                 ));
                 if m.swap_total > 0 {
                     ui.label(RichText::new("·").color(MUTED));
                     ui.label(format!(
                         "swap {} / {}",
-                        fmt_bytes(m.swap_total - m.swap_free),
-                        fmt_bytes(m.swap_total)
+                        fmt_bytes(m.swap_total - m.swap_free, locale),
+                        fmt_bytes(m.swap_total, locale)
                     ));
                 }
             });
@@ -805,7 +803,7 @@ impl Clean {
         procs: &[ProcInfo],
         locked: &dyn Fn(&ProcInfo) -> bool,
         locale: Locale,
-        out: &mut Vec<CleanOut>,
+        out: &mut Vec<AddonAction>,
     ) {
         let zombies = Self::zombies(procs, locked);
         let title = format!("Zombies · {}", zombies.len());
@@ -825,7 +823,7 @@ impl Clean {
                     match &z.parent {
                         Some((ppid, pname)) => {
                             if ui.small_button(format!("{} · {pname} ({ppid})", locale.text("encerrar pai", "terminate parent"))).on_hover_text(locale.text("Zombie não morre com sinal: já está morto. Some quando o pai recolhe o estado ou quando o pai cai.", "A zombie does not die from a signal: it is already dead. It disappears when the parent reaps it or exits.")).clicked() {
-                                out.push(CleanOut::Kill(vec![*ppid]));
+                                out.push(AddonAction::Kill(vec![*ppid]));
                             }
                         }
                         None => {
@@ -845,7 +843,7 @@ impl Clean {
             format!(
                 "{} · {} {}",
                 locale.text("Disco", "Disk"),
-                fmt_bytes(total),
+                fmt_bytes(total, locale),
                 locale.text("recuperáveis", "reclaimable")
             )
         };
@@ -908,7 +906,7 @@ impl Clean {
                         };
                         ui.label(name).on_hover_text(t.path.display().to_string());
                         ui.label(if t.bytes > 0 {
-                            fmt_bytes_short(t.bytes)
+                            fmt_bytes_short(t.bytes, locale)
                         } else {
                             "–".into()
                         });
@@ -940,13 +938,13 @@ impl Clean {
                                         if locale == Locale::Portuguese {
                                             format!(
                                                 "Apagar {} ({} itens)?",
-                                                fmt_bytes_short(t.bytes),
+                                                fmt_bytes_short(t.bytes, locale),
                                                 t.items
                                             )
                                         } else {
                                             format!(
                                                 "Delete {} ({} items)?",
-                                                fmt_bytes_short(t.bytes),
+                                                fmt_bytes_short(t.bytes, locale),
                                                 t.items
                                             )
                                         }
@@ -989,7 +987,7 @@ impl Clean {
 /// Bloco com título: caixa do fundo da janela dentro do card, como as linhas dos addons.
 fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(crate::app::BG)
+        .fill(BG)
         .corner_radius(crate::kit::ROW_R)
         .inner_margin(12.0)
         .show(ui, |ui| {

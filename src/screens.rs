@@ -38,9 +38,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSENDCHANGING, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, WS_EX_TOOLWINDOW,
 };
 
-use crate::app::{ACCENT, ACCENT_BG, LINE, MUTED, SURFACE, SURFACE_HI, TEXT};
 use crate::config::{Config, ScreenPreset, ScreenSlot};
 use crate::icons::IconBank;
+use crate::kit::{AddonAction, ACCENT, ACCENT_BG, LINE, MUTED, SURFACE, SURFACE_HI, TEXT};
 use crate::procs::ProcInfo;
 
 /// `MONITORINFOF_PRIMARY` — a crate `windows` 0.61 não expõe esta constante.
@@ -49,12 +49,6 @@ const PRIMARY_FLAG: u32 = 0x0000_0001;
 /// Quanto tempo um cenário espera a janela de um programa que ele acabou de abrir.
 /// Depois disso desiste e diz qual não apareceu, em vez de ficar esperando calado.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(25);
-
-pub enum ScreenOut {
-    Toast(String, bool),
-    /// A aba mexeu na config (cenários, grade, encaixe) — o `App` grava.
-    SaveCfg,
-}
 
 // ---------- geometria ----------
 
@@ -587,7 +581,7 @@ impl Screens {
         ui: &mut egui::Ui,
         procs: &[ProcInfo],
         cfg: &mut Config,
-    ) -> Vec<ScreenOut> {
+    ) -> Vec<AddonAction> {
         let locale = cfg.locale;
         self.maybe_rescan(procs);
         if self.icons.poll(ui.ctx()) {
@@ -670,7 +664,7 @@ impl Screens {
     }
 
     /// O mapa: monitores em escala, janelas arrastáveis, zonas da grade em fantasma.
-    fn map(&mut self, ui: &mut egui::Ui, cfg: &Config, out: &mut Vec<ScreenOut>) {
+    fn map(&mut self, ui: &mut egui::Ui, cfg: &Config, out: &mut Vec<AddonAction>) {
         let h = 250.0_f32;
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
         let p = ui.painter_at(rect);
@@ -886,7 +880,7 @@ impl Screens {
         if let Some((hwnd, tgt)) = drop_at {
             match place_for(hwnd, tgt, cfg.locale) {
                 Ok(()) => self.last_scan = None,
-                Err(e) => out.push(ScreenOut::Toast(
+                Err(e) => out.push(AddonAction::Toast(
                     if cfg.locale == Locale::Portuguese {
                         format!("não deu para mover: {e}")
                     } else {
@@ -902,7 +896,7 @@ impl Screens {
     }
 
     /// Grade, encaixe e distribuição — a fileira embaixo do mapa.
-    fn controls(&mut self, ui: &mut egui::Ui, cfg: &mut Config, out: &mut Vec<ScreenOut>) {
+    fn controls(&mut self, ui: &mut egui::Ui, cfg: &mut Config, out: &mut Vec<AddonAction>) {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(cfg.locale.text("Grade:", "Grid:")).small().color(MUTED));
             let cur = self.grid(cfg);
@@ -917,7 +911,7 @@ impl Screens {
                 });
             if id != cur.id {
                 cfg.screen_grid = id;
-                out.push(ScreenOut::SaveCfg);
+                out.push(AddonAction::SaveCfg);
             }
             let mut snap = cfg.screen_snap;
             if ui
@@ -926,7 +920,7 @@ impl Screens {
                 .changed()
             {
                 cfg.screen_snap = snap;
-                out.push(ScreenOut::SaveCfg);
+                out.push(AddonAction::SaveCfg);
             }
 
             ui.separator();
@@ -959,7 +953,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
         mi: usize,
         grid: &'static Grid,
         locale: Locale,
-        out: &mut Vec<ScreenOut>,
+        out: &mut Vec<AddonAction>,
     ) {
         let Some(m) = self.mons.get(mi).cloned() else {
             return;
@@ -980,7 +974,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
         }
         self.last_scan = None;
         if erros > 0 {
-            out.push(ScreenOut::Toast(
+            out.push(AddonAction::Toast(
                 if locale == Locale::Portuguese {
                     format!(
                         "{erros} janela(s) não aceitaram mover — provavelmente rodam como admin"
@@ -991,7 +985,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
                 true,
             ));
         } else {
-            out.push(ScreenOut::Toast(
+            out.push(AddonAction::Toast(
                 if locale == Locale::Portuguese {
                     format!(
                         "{} janela(s) encaixadas em \"{}\"",
@@ -1011,7 +1005,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
     }
 
     /// Coluna esquerda: as janelas abertas agora.
-    fn windows_panel(&mut self, ui: &mut egui::Ui, cfg: &mut Config, out: &mut Vec<ScreenOut>) {
+    fn windows_panel(&mut self, ui: &mut egui::Ui, cfg: &mut Config, out: &mut Vec<AddonAction>) {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(cfg.locale.text("Janelas abertas", "Open windows"))
@@ -1096,7 +1090,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
                                     let src = self.mons[w.monitor].work;
                                     let f = w.rect.frac_in(src);
                                     if let Err(e) = place_for(w.hwnd, m.work.frac(f), cfg.locale) {
-                                        out.push(ScreenOut::Toast(if cfg.locale == Locale::Portuguese { format!("não deu para mover: {e}") } else { format!("could not move window: {e}") }, true));
+                                        out.push(AddonAction::Toast(if cfg.locale == Locale::Portuguese { format!("não deu para mover: {e}") } else { format!("could not move window: {e}") }, true));
                                     }
                                     self.last_scan = None;
                                 }
@@ -1131,9 +1125,9 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
         }
     }
 
-    fn add_slot_from(&mut self, w: &Win, cfg: &mut Config, out: &mut Vec<ScreenOut>) {
+    fn add_slot_from(&mut self, w: &Win, cfg: &mut Config, out: &mut Vec<AddonAction>) {
         if self.preset_sel.is_empty() || !cfg.screen_presets.contains_key(&self.preset_sel) {
-            out.push(ScreenOut::Toast(
+            out.push(AddonAction::Toast(
                 cfg.locale
                     .text(
                         "escolha ou crie um cenário antes",
@@ -1145,7 +1139,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
             return;
         }
         if w.exe.is_empty() {
-            out.push(ScreenOut::Toast(
+            out.push(AddonAction::Toast(
                 if cfg.locale == Locale::Portuguese {
                     format!(
                         "sem caminho do executável de \"{}\" — cenário não conseguiria reabrir",
@@ -1181,7 +1175,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
         if let Some(p) = cfg.screen_presets.get_mut(&name) {
             p.slots.push(slot);
         }
-        out.push(ScreenOut::Toast(
+        out.push(AddonAction::Toast(
             if cfg.locale == Locale::Portuguese {
                 format!("adicionado ao cenário \"{name}\"")
             } else {
@@ -1189,11 +1183,11 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
             },
             false,
         ));
-        out.push(ScreenOut::SaveCfg);
+        out.push(AddonAction::SaveCfg);
     }
 
     /// Coluna direita: cenários salvos e o conteúdo do selecionado.
-    fn preset_panel(&mut self, ui: &mut egui::Ui, cfg: &mut Config, out: &mut Vec<ScreenOut>) {
+    fn preset_panel(&mut self, ui: &mut egui::Ui, cfg: &mut Config, out: &mut Vec<AddonAction>) {
         ui.label(
             RichText::new(cfg.locale.text("Cenários", "Scenes"))
                 .strong()
@@ -1247,7 +1241,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
                 .clicked()
             {
                 cfg.screen_presets.remove(&self.preset_sel);
-                out.push(ScreenOut::Toast(
+                out.push(AddonAction::Toast(
                     if cfg.locale == Locale::Portuguese {
                         format!("cenário \"{}\" excluído", self.preset_sel)
                     } else {
@@ -1256,7 +1250,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
                     false,
                 ));
                 self.preset_sel.clear();
-                out.push(ScreenOut::SaveCfg);
+                out.push(AddonAction::SaveCfg);
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -1278,7 +1272,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
                 cfg.screen_presets.entry(name.clone()).or_default();
                 self.preset_sel = name.clone();
                 self.preset_name.clear();
-                out.push(ScreenOut::Toast(
+                out.push(AddonAction::Toast(
                     if cfg.locale == Locale::Portuguese {
                         format!("cenário \"{name}\" criado")
                     } else {
@@ -1286,7 +1280,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
                     },
                     false,
                 ));
-                out.push(ScreenOut::SaveCfg);
+                out.push(AddonAction::SaveCfg);
             }
             if ui
                 .add_enabled(
@@ -1306,7 +1300,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
                 cfg.screen_presets.insert(name.clone(), p);
                 self.preset_sel = name.clone();
                 self.preset_name.clear();
-                out.push(ScreenOut::Toast(
+                out.push(AddonAction::Toast(
                     if cfg.locale == Locale::Portuguese {
                         format!("cenário \"{name}\" salvo com {n} janela(s)")
                     } else {
@@ -1314,7 +1308,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
                     },
                     false,
                 ));
-                out.push(ScreenOut::SaveCfg);
+                out.push(AddonAction::SaveCfg);
             }
         });
 
@@ -1434,7 +1428,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
             changed = true;
         }
         if changed {
-            out.push(ScreenOut::SaveCfg);
+            out.push(AddonAction::SaveCfg);
         }
     }
 
@@ -1467,7 +1461,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
 
     /// Aplica um cenário: o que já está aberto vai para o lugar agora; o que falta é
     /// aberto e entra na fila de espera — a UI não pode travar esperando o Chrome subir.
-    fn apply_preset(&mut self, preset: &ScreenPreset, locale: Locale, out: &mut Vec<ScreenOut>) {
+    fn apply_preset(&mut self, preset: &ScreenPreset, locale: Locale, out: &mut Vec<AddonAction>) {
         let mut used: HashSet<isize> = HashSet::new();
         let mut movidas = 0;
         let mut abrindo = 0;
@@ -1503,7 +1497,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
         }
         self.last_scan = None;
         if erros.is_empty() {
-            out.push(ScreenOut::Toast(
+            out.push(AddonAction::Toast(
                 if locale == Locale::Portuguese {
                     format!("{movidas} posicionada(s), {abrindo} abrindo")
                 } else {
@@ -1512,7 +1506,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
                 false,
             ));
         } else {
-            out.push(ScreenOut::Toast(
+            out.push(AddonAction::Toast(
                 if locale == Locale::Portuguese {
                     format!(
                         "{movidas} posicionada(s), {abrindo} abrindo · {}",
@@ -1530,7 +1524,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
     }
 
     /// A cada frame: as janelas que os cenários estão esperando já apareceram?
-    fn pump_waiting(&mut self, locale: Locale, out: &mut Vec<ScreenOut>) {
+    fn pump_waiting(&mut self, locale: Locale, out: &mut Vec<AddonAction>) {
         if self.waiting.is_empty() {
             return;
         }
@@ -1543,7 +1537,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
                 Some(hwnd) => {
                     if let Some(t) = slot_target(&w.slot, &mons) {
                         if let Err(e) = place_for(hwnd, t, locale) {
-                            out.push(ScreenOut::Toast(
+                            out.push(AddonAction::Toast(
                                 format!("{}: {e}", slot_label(&w.slot)),
                                 true,
                             ));
@@ -1552,7 +1546,7 @@ Encaixa as {n} janela(s) deste monitor nas {} zona(s) da grade \"{}\"",
                     self.last_scan = None;
                 }
                 None if w.since.elapsed() > LAUNCH_TIMEOUT => {
-                    out.push(ScreenOut::Toast(
+                    out.push(AddonAction::Toast(
                         if locale == Locale::Portuguese {
                             format!(
                                 "{}: a janela não apareceu em {}s",

@@ -36,19 +36,12 @@ use windows::Win32::System::TaskScheduler::{
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
-use crate::app::{ACCENT, ACCENT_BG, LINE, MUTED, SURFACE, SURFACE_HI};
 use crate::config::{BootGroup, Config, Locale};
 use crate::icons::IconBank;
+use crate::kit::{AddonAction, ACCENT, ACCENT_BG, LINE, MUTED, SURFACE, SURFACE_HI};
 use crate::procs::{self, ProcInfo};
 use crate::sys::{self, SvcStart, SysResult};
 use crate::usage;
-
-pub enum BootOut {
-    Toast(String, bool),
-    Kill(Vec<u32>),
-    /// A Partida mexeu na config (presets) — o `App` grava.
-    SaveCfg,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
@@ -617,7 +610,7 @@ impl Boot {
         is_admin: bool,
         cfg: &mut Config,
         tracker: &usage::Tracker,
-    ) -> Vec<BootOut> {
+    ) -> Vec<AddonAction> {
         while let Ok(_r) = self.rx.try_recv() {
             self.busy = self.busy.saturating_sub(1);
             self.last_refresh = None;
@@ -847,7 +840,7 @@ Clique para ver só estas.",
                 if g != cur {
                     cfg.boot_group = g;
                     self.collapsed.clear();
-                    out.push(BootOut::SaveCfg);
+                    out.push(AddonAction::SaveCfg);
                 }
             }
             if cur != BootGroup::Flat {
@@ -1319,7 +1312,7 @@ Clique para ver só estas.",
             });
         }
         if let Some(pids) = kill {
-            out.push(BootOut::Kill(pids));
+            out.push(AddonAction::Kill(pids));
         }
 
         if let Some(p) = confirm {
@@ -1426,7 +1419,7 @@ Clique para ver só estas.",
         ui: &mut egui::Ui,
         confirm: &mut Option<Pending>,
         cfg: &mut Config,
-        out: &mut Vec<BootOut>,
+        out: &mut Vec<AddonAction>,
     ) {
         let locale = cfg.locale;
         ui.label(
@@ -1469,7 +1462,7 @@ Clique para ver só estas.",
                 .unwrap_or_default();
             let diff = preset_diff(&self.entries, &want);
             if diff.is_empty() {
-                out.push(BootOut::Toast(
+                out.push(AddonAction::Toast(
                     if locale == Locale::Portuguese {
                         format!("{}: a partida já está assim", self.preset_sel)
                     } else {
@@ -1547,7 +1540,7 @@ Clique para ver só estas.",
             .clicked()
         {
             cfg.boot_presets.remove(&self.preset_sel);
-            out.push(BootOut::Toast(
+            out.push(AddonAction::Toast(
                 if locale == Locale::Portuguese {
                     format!("preset \"{}\" excluído", self.preset_sel)
                 } else {
@@ -1556,7 +1549,7 @@ Clique para ver só estas.",
                 false,
             ));
             self.preset_sel.clear();
-            out.push(BootOut::SaveCfg);
+            out.push(AddonAction::SaveCfg);
         }
 
         ui.add_space(6.0);
@@ -1590,7 +1583,7 @@ Clique para ver só estas.",
             cfg.boot_presets.insert(name.clone(), snap);
             self.preset_sel = name.clone();
             self.preset_name.clear();
-            out.push(BootOut::Toast(
+            out.push(AddonAction::Toast(
                 if locale == Locale::Portuguese {
                     format!("preset \"{name}\" salvo com {n} entradas")
                 } else {
@@ -1598,7 +1591,7 @@ Clique para ver só estas.",
                 },
                 false,
             ));
-            out.push(BootOut::SaveCfg);
+            out.push(AddonAction::SaveCfg);
         }
     }
 
@@ -1722,7 +1715,7 @@ Clique para ver só estas.",
         }
     }
 
-    fn run(&mut self, action: Action, is_admin: bool, locale: Locale, out: &mut Vec<BootOut>) {
+    fn run(&mut self, action: Action, is_admin: bool, locale: Locale, out: &mut Vec<AddonAction>) {
         match action {
             Action::Toggle(e, enabled) => {
                 let label = format!(
@@ -1744,7 +1737,7 @@ Clique para ver só estas.",
                 );
                 match apply_toggle(&e, enabled) {
                     Ok(()) => {
-                        out.push(BootOut::Toast(
+                        out.push(AddonAction::Toast(
                             if locale == Locale::Portuguese {
                                 format!(
                                     "{}: {}",
@@ -1774,14 +1767,14 @@ Clique para ver só estas.",
                         self.busy += 1;
                         sys::run_elevated_ps(label, toggle_ps(&e, enabled), self.tx.clone());
                     }
-                    Err(err) => out.push(BootOut::Toast(format!("{}: {err}", e.name), true)),
+                    Err(err) => out.push(AddonAction::Toast(format!("{}: {err}", e.name), true)),
                 }
             }
             Action::Remove(e) => {
                 let label = format!("{}: {}", e.name, locale.text("remover", "remove"));
                 match apply_remove(&e) {
                     Ok(()) => {
-                        out.push(BootOut::Toast(
+                        out.push(AddonAction::Toast(
                             if locale == Locale::Portuguese {
                                 format!("{}: removido da partida", e.name)
                             } else {
@@ -1795,7 +1788,7 @@ Clique para ver só estas.",
                         self.busy += 1;
                         sys::run_elevated_ps(label, remove_ps(&e), self.tx.clone());
                     }
-                    Err(err) => out.push(BootOut::Toast(format!("{}: {err}", e.name), true)),
+                    Err(err) => out.push(AddonAction::Toast(format!("{}: {err}", e.name), true)),
                 }
             }
             Action::Preset(name, list) => {
@@ -1846,11 +1839,11 @@ Clique para ver só estas.",
                         locale.text("falharam", "failed")
                     ));
                 }
-                out.push(BootOut::Toast(msg, !failed.is_empty()));
+                out.push(AddonAction::Toast(msg, !failed.is_empty()));
             }
             Action::AddStartup { exe, label } => match create_startup_lnk(&exe, &label) {
                 Ok(name) => {
-                    out.push(BootOut::Toast(
+                    out.push(AddonAction::Toast(
                         if locale == Locale::Portuguese {
                             format!("{name} agora sobe com o PC")
                         } else {
@@ -1860,7 +1853,7 @@ Clique para ver só estas.",
                     ));
                     self.last_refresh = None;
                 }
-                Err(err) => out.push(BootOut::Toast(format!("{label}: {err}"), true)),
+                Err(err) => out.push(AddonAction::Toast(format!("{label}: {err}"), true)),
             },
         }
     }

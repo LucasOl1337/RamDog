@@ -7,16 +7,10 @@ use std::time::{Duration, Instant};
 use egui::{Color32, RichText};
 use serde_json::json;
 
-use crate::app::{fmt_bytes, fmt_bytes_short, LINE, MUTED, SURFACE, SURFACE_HI};
 use crate::config::Locale;
+use crate::kit::{self, fmt_bytes, fmt_bytes_short, AddonAction, LINE, MUTED, SURFACE, SURFACE_HI};
 use crate::procs::ProcInfo;
 use crate::sys::{self, DefenderStatus, SvcStart, SvcState, SvcStatus, SysResult};
-
-/// Eventos que a visão devolve para o App tratar.
-pub enum DrainOut {
-    Toast(String, bool),
-    Kill(Vec<u32>),
-}
 
 enum Action {
     SvcStop(&'static str),
@@ -177,7 +171,7 @@ impl Drains {
         self.exclusions_text = set.into_iter().collect::<Vec<_>>().join("\n");
     }
 
-    fn run(&mut self, action: Action, is_admin: bool, locale: Locale, out: &mut Vec<DrainOut>) {
+    fn run(&mut self, action: Action, is_admin: bool, locale: Locale, out: &mut Vec<AddonAction>) {
         // Ações diretas quando dá (sem UAC); senão PowerShell elevado.
         let elevated = |label: &str, script: String, this: &mut Self| {
             this.busy += 1;
@@ -187,11 +181,11 @@ impl Drains {
             Action::SvcStop(name) => {
                 if is_admin {
                     match sys::stop_service(name) {
-                        Ok(()) => out.push(DrainOut::Toast(
+                        Ok(()) => out.push(AddonAction::Toast(
                             format!("{name}: {}", locale.text("parado", "stopped")),
                             false,
                         )),
-                        Err(e) => out.push(DrainOut::Toast(format!("{name}: {e}"), true)),
+                        Err(e) => out.push(AddonAction::Toast(format!("{name}: {e}"), true)),
                     }
                     self.last_refresh = None;
                 } else {
@@ -211,7 +205,7 @@ impl Drains {
                         }
                     });
                     match r {
-                        Ok(()) => out.push(DrainOut::Toast(
+                        Ok(()) => out.push(AddonAction::Toast(
                             format!(
                                 "{name}: {}",
                                 locale.text(
@@ -221,7 +215,7 @@ impl Drains {
                             ),
                             false,
                         )),
-                        Err(e) => out.push(DrainOut::Toast(format!("{name}: {e}"), true)),
+                        Err(e) => out.push(AddonAction::Toast(format!("{name}: {e}"), true)),
                     }
                     self.last_refresh = None;
                 } else {
@@ -237,11 +231,11 @@ impl Drains {
                     let r = sys::set_start_type(name, SvcStart::Auto)
                         .and_then(|_| sys::start_service(name));
                     match r {
-                        Ok(()) => out.push(DrainOut::Toast(
+                        Ok(()) => out.push(AddonAction::Toast(
                             format!("{name}: {}", locale.text("reativado", "re-enabled")),
                             false,
                         )),
-                        Err(e) => out.push(DrainOut::Toast(format!("{name}: {e}"), true)),
+                        Err(e) => out.push(AddonAction::Toast(format!("{name}: {e}"), true)),
                     }
                     self.last_refresh = None;
                 } else {
@@ -312,15 +306,15 @@ impl Drains {
         procs: &[ProcInfo],
         is_admin: bool,
         locale: Locale,
-    ) -> Vec<DrainOut> {
+    ) -> Vec<AddonAction> {
         let mut out = Vec::new();
         self.maybe_refresh();
         self.seed_exclusions(procs);
         while let Ok(r) = self.rx.try_recv() {
             self.busy = self.busy.saturating_sub(1);
             match r.result {
-                Ok(()) => out.push(DrainOut::Toast(format!("{}: ok", r.label), false)),
-                Err(e) => out.push(DrainOut::Toast(format!("{}: {e}", r.label), true)),
+                Ok(()) => out.push(AddonAction::Toast(format!("{}: ok", r.label), false)),
+                Err(e) => out.push(AddonAction::Toast(format!("{}: {e}", r.label), true)),
             }
             self.last_refresh = None;
         }
@@ -378,7 +372,7 @@ impl Drains {
 
             // ---------- Defender ----------
             let (mp_ram, mp_cpu, _) = by_name.get("msmpeng.exe").cloned().unwrap_or((0, 0.0, Vec::new()));
-            section(ui, locale.text("Microsoft Defender", "Microsoft Defender"), &format!("MsMpEng.exe {} · CPU {:.1}%", fmt_bytes(mp_ram), mp_cpu), |ui| {
+            section(ui, locale.text("Microsoft Defender", "Microsoft Defender"), &format!("MsMpEng.exe {} · CPU {:.1}%", fmt_bytes(mp_ram, locale), mp_cpu), |ui| {
                 ui.label(RichText::new(locale.text("Processo protegido pelo kernel: nem admin consegue finalizá-lo, e o serviço WinDefend não aceita parar. O que funciona é reduzir o trabalho dele:", "Kernel-protected process: even admin cannot terminate it, and WinDefend will not stop. What works is reducing its workload:")).color(muted));
                 ui.add_space(4.0);
                 let d = self.defender.clone();
@@ -397,7 +391,7 @@ impl Drains {
                     if ui.add(egui::Button::new(RichText::new(locale.text("Adicionar exclusões", "Add exclusions")).strong())).clicked() {
                         let paths: Vec<String> = self.exclusions_text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
                         if paths.is_empty() {
-                            out.push(DrainOut::Toast(locale.text("Nenhuma pasta informada", "No folder provided").into(), true));
+                            out.push(AddonAction::Toast(locale.text("Nenhuma pasta informada", "No folder provided").into(), true));
                         } else {
                             confirm = Some(Pending {
                                 title: locale.text("Excluir pastas da varredura do Defender", "Exclude folders from Defender scanning").into(),
@@ -442,7 +436,7 @@ impl Drains {
                     if tp_on {
                         ui.label(RichText::new(locale.text("bloqueado pelo Tamper Protection — desligue-o em Segurança do Windows › Proteção contra vírus › Gerenciar configurações", "Blocked by Tamper Protection — turn it off in Windows Security › Virus & threat protection › Manage settings")).color(muted).small());
                         if ui.small_button(locale.text("Abrir Segurança do Windows", "Open Windows Security")).clicked() {
-                            crate::app::open_url("windowsdefender://threatsettings");
+                            kit::open_url("windowsdefender://threatsettings");
                         }
                     }
                 });
@@ -496,7 +490,7 @@ impl Drains {
                         } else {
                             0
                         };
-                        ui.label(RichText::new(if ram > 0 { fmt_bytes_short(ram) } else { "–".into() }).monospace());
+                        ui.label(RichText::new(if ram > 0 { fmt_bytes_short(ram, locale) } else { "–".into() }).monospace());
                         ui.horizontal(|ui| {
                             if st.state == SvcState::Running && ui.small_button(locale.text("Parar", "Stop")).on_hover_text(locale.text("Para agora; volta no próximo boot (ou quando algo pedir)", "Stops now; returns on the next boot (or when requested)")).clicked() {
                                 queued.push(Action::SvcStop(e.name));
@@ -533,7 +527,7 @@ impl Drains {
                         });
                         ui.label(RichText::new(locale.text("em execução", "running")).color(muted));
                         let pn = match *name { "WinDefend" => "msmpeng.exe", "WdNisSvc" => "nissrv.exe", _ => "mpdefendercoreservice.exe" };
-                        ui.label(RichText::new(by_name.get(pn).map(|x| fmt_bytes_short(x.0)).unwrap_or_else(|| "–".into())).monospace());
+                        ui.label(RichText::new(by_name.get(pn).map(|x| fmt_bytes_short(x.0, locale)).unwrap_or_else(|| "–".into())).monospace());
                         ui.label(RichText::new("🔒").color(muted));
                         ui.end_row();
                     }
@@ -560,10 +554,10 @@ impl Drains {
                         }
                         ui.vertical(|ui| { ui.set_width(230.0); ui.label(RichText::new(a.label).strong()); });
                         ui.vertical(|ui| { ui.set_max_width(440.0); ui.add(egui::Label::new(RichText::new(a.why).color(muted).small()).wrap()); });
-                        ui.label(RichText::new(if ram > 0 { format!("{} · {} {}", fmt_bytes_short(ram), pids.len(), locale.text("proc.", "proc.")) } else { locale.text("não está rodando", "not running").into() }).color(if ram > 0 { accent } else { muted }).monospace());
+                        ui.label(RichText::new(if ram > 0 { format!("{} · {} {}", fmt_bytes_short(ram, locale), pids.len(), locale.text("proc.", "proc.")) } else { locale.text("não está rodando", "not running").into() }).color(if ram > 0 { accent } else { muted }).monospace());
                         ui.horizontal(|ui| {
                             if !pids.is_empty() && ui.small_button(locale.text("Finalizar", "Terminate")).on_hover_text(locale.text("Encerra os processos agora (o app pode voltar sozinho)", "Terminates the processes now (the app may restart itself)")).clicked() {
-                                out.push(DrainOut::Kill(pids.clone()));
+                                out.push(AddonAction::Kill(pids.clone()));
                             }
                             if ui.add(egui::Button::new(RichText::new(locale.text("Desinstalar", "Uninstall")).color(warn_c)).small()).clicked() {
                                 confirm = Some(Pending {

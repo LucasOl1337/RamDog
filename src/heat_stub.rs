@@ -2,12 +2,8 @@
 use crate::categories::Category;
 use crate::config::Locale;
 use crate::hwtemp::HwTemp;
+use crate::kit::AddonAction;
 use crate::procs::ProcInfo;
-
-pub enum HeatOut {
-    Kill(Vec<u32>),
-    Toast(String, bool),
-}
 
 #[derive(Default)]
 pub struct Heat;
@@ -23,7 +19,7 @@ impl Heat {
         _cat: &dyn Fn(u32) -> Category,
         _auto: bool,
         _locale: Locale,
-    ) -> Vec<HeatOut> {
+    ) -> Vec<AddonAction> {
         Vec::new()
     }
     pub fn ui(
@@ -32,7 +28,7 @@ impl Heat {
         locale: Locale,
         _hw: &HwTemp,
         _auto: &mut bool,
-    ) -> Vec<HeatOut> {
+    ) -> Vec<AddonAction> {
         ui.label(locale.text(
             "Quem esquenta ainda é só Linux: CPU por processo, largados e o modo silencioso.",
             "What's heating is currently Linux-only: per-process CPU, left-behind processes, and quiet mode.",

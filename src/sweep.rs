@@ -15,16 +15,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use egui::{Align, Color32, Layout, RichText};
 use serde::{Deserialize, Serialize};
 
-use crate::app::{fmt_age, fmt_bytes, fmt_bytes_short, MUTED};
 use crate::categories::Category;
 use crate::config::Locale;
 use crate::identity::{self, Kind};
+use crate::kit::{fmt_age, fmt_bytes, fmt_bytes_short, launcher_label, AddonAction, MUTED};
 use crate::procs::ProcInfo;
-
-pub enum SweepOut {
-    Kill(Vec<u32>),
-    Toast(String),
-}
 
 /// CPU (todos os núcleos = 100%) acima disso conta como uso. 0,5% de 16 núcleos é ~8% de
 /// um núcleo: um Node parado esperando entrada fica abaixo, um build ou um vídeo fica acima.
@@ -1030,7 +1025,7 @@ impl Sweep {
             .unwrap_or(r.tier == Tier::Close)
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, locale: Locale) -> Vec<SweepOut> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, locale: Locale) -> Vec<AddonAction> {
         let mut out = Vec::new();
         let en = locale == Locale::English;
         crate::kit::intro(ui, locale.text(
@@ -1110,7 +1105,7 @@ impl Sweep {
                         format!("Confirmar: fechar {n_apps} app(s)")
                     };
                     if ui.add(crate::kit::danger(&label)).clicked() {
-                        out.push(SweepOut::Kill(kill.clone()));
+                        out.push(AddonAction::Kill(kill.clone()));
                         for k in &picked {
                             self.picked.remove(k);
                         }
@@ -1121,9 +1116,9 @@ impl Sweep {
                     let label = if kill.is_empty() {
                         locale.text("Nada marcado", "Nothing selected").to_string()
                     } else if en {
-                        format!("Close {n_apps} app(s) · {} processes · {}", kill.len(), fmt_bytes(ram))
+                        format!("Close {n_apps} app(s) · {} processes · {}", kill.len(), fmt_bytes(ram, locale))
                     } else {
-                        format!("Fechar {n_apps} app(s) · {} processos · {}", kill.len(), fmt_bytes(ram))
+                        format!("Fechar {n_apps} app(s) · {} processos · {}", kill.len(), fmt_bytes(ram, locale))
                     };
                     if ui
                         .add_enabled(!kill.is_empty(), crate::kit::primary(&label))
@@ -1180,7 +1175,7 @@ impl Sweep {
                         .filter(|(pid, _)| counted.insert(*pid))
                         .map(|(_, m)| m)
                         .sum();
-                    let head = format!("{title} · {} · {}", group.len(), fmt_bytes_short(group_ram));
+                    let head = format!("{title} · {} · {}", group.len(), fmt_bytes_short(group_ram, locale));
                     let mut body = |ui: &mut egui::Ui, this: &mut Sweep| {
                         ui.horizontal(|ui| {
                             ui.label(crate::kit::muted(hint));
@@ -1228,7 +1223,7 @@ impl Sweep {
                 }
             });
         if let Some(t) = toast {
-            out.push(SweepOut::Toast(t));
+            out.push(AddonAction::Toast(t, false));
         }
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(1));
@@ -1263,7 +1258,7 @@ impl Sweep {
                                 .truncate(),
                             );
                         });
-                        let base = crate::app::launcher_label(r.detail.clone(), locale);
+                        let base = launcher_label(r.detail.clone(), locale);
                         let detail = match (r.children, locale) {
                             (0, _) => base,
                             (1, Locale::English) => format!("{base} · takes 1 child process"),
@@ -1290,7 +1285,7 @@ impl Sweep {
                     ui.add_sized(
                         [80.0, 18.0],
                         egui::Label::new(
-                            RichText::new(fmt_bytes_short(r.ram)).monospace().size(12.5),
+                            RichText::new(fmt_bytes_short(r.ram, locale)).monospace().size(12.5),
                         ),
                     )
                     .on_hover_text(locale.text(
