@@ -2,7 +2,7 @@
 //! acima dele, e os dois serviços que seguram a temperatura (`cpu-teto` e
 //! `ventoinha-calma`) num botão só.
 //!
-//! "Largado" é a mesma regra da Faxina (`sweep::lineage`): subindo pelos shells, quem abriu
+//! "Largado" é a mesma regra compartilhada de `process_graph::ProcessGraph`: subindo pelos shells, quem abriu
 //! já saiu e o processo ficou pendurado no systemd. CPU recente é medida aqui, por marcas
 //! de `cpu_secs` a cada 15 s, porque a média da vida inteira esconde quem começou a girar
 //! agora e exagera quem girou só no começo.
@@ -12,13 +12,12 @@ use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, Layout, RichText};
 
-use crate::categories::Category;
 use crate::config::Locale;
 use crate::hwtemp::HwTemp;
 use crate::identity::Kind;
 use crate::kit::{fmt_age, AddonAction, MUTED};
+use crate::process_graph::{Lineage, Owner, ProcessGraph};
 use crate::procs::ProcInfo;
-use crate::sweep::{self, Lineage, Owner};
 
 /// Média da vida inteira: entra com 1/4 de núcleo depois de meia hora de vida.
 const LIFE_AGE: u64 = 30 * 60;
@@ -349,12 +348,11 @@ impl Heat {
     /// automática não podem depender de alguém estar olhando.
     pub fn observe(
         &mut self,
-        procs: &[ProcInfo],
-        locked: &dyn Fn(&ProcInfo) -> bool,
-        cat: &dyn Fn(u32) -> Category,
+        graph: &ProcessGraph<'_>,
         auto: bool,
         locale: Locale,
     ) -> Vec<AddonAction> {
+        let procs = graph.procs();
         let mut out = self.poll_jobs();
         if self.status.poll() {
             if let Some(e) = &self.status.error {
@@ -400,7 +398,7 @@ impl Heat {
             }
             Some((((cpu.get(&pid)? - c) / span).max(0.0), span as u64))
         };
-        let lin = sweep::lineage(procs, locked, cat);
+        let lin = graph.lineage();
         self.rows = build_rows(procs, &lin, &rate, crate::procs::now_filetime());
 
         let alive: HashSet<(u32, i64)> = procs.iter().map(|p| (p.pid, p.create_time)).collect();
@@ -965,7 +963,9 @@ mod tests {
     }
 
     fn rows(procs: &[ProcInfo], rate: &dyn Fn(u32) -> Option<(f64, u64)>) -> Vec<Row> {
-        let lin = sweep::lineage(procs, &|p| p.pid == 1, &|_| Category::Other);
+        let lin = crate::process_graph::lineage(procs, &|p| p.pid == 1, &|_| {
+            crate::categories::Category::Other
+        });
         build_rows(procs, &lin, rate, 0)
     }
 
@@ -1051,10 +1051,14 @@ mod tests {
         let procs = crate::procs::Sampler::new().sample();
         let cats = crate::categories::classify(&procs, &HashMap::new());
         let me = std::process::id();
-        let lin = sweep::lineage(
+        let lin = crate::process_graph::lineage(
             &procs,
             &|p| crate::categories::is_critical(&p.name_lower, p.pid) || p.pid == me,
-            &|pid| cats.get(&pid).copied().unwrap_or(Category::Other),
+            &|pid| {
+                cats.get(&pid)
+                    .copied()
+                    .unwrap_or(crate::categories::Category::Other)
+            },
         );
         let now_ft = crate::procs::now_filetime();
         // Abaixo do corte, só pra conferir a classe de cada dono.

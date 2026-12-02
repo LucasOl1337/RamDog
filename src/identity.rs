@@ -121,6 +121,14 @@ pub fn of_own(p: &crate::procs::ProcInfo) -> Identity {
 }
 
 pub fn resolve(facts: Facts<'_>) -> Identity {
+    resolve_with_steam(facts, &steam_name)
+}
+
+/// Pure identity resolution with an injectable Steam `.acf` title lookup seam.
+pub fn resolve_with_steam(
+    facts: Facts<'_>,
+    lookup_steam: &dyn Fn(u32) -> Option<String>,
+) -> Identity {
     // O cliente Steam relançado por um atalho carrega `steam://rungameid/2357570` na linha de
     // comando e fica horas vivo depois do jogo fechar. Não é o jogo: é a Steam.
     if is_steam_client(facts.name, facts.exe_path) {
@@ -133,7 +141,7 @@ pub fn resolve(facts: Facts<'_>) -> Identity {
     }
     if let Some(id) = steam_id(&facts) {
         let label = windows_game_label(&facts)
-            .or_else(|| steam_name(id))
+            .or_else(|| lookup_steam(id))
             .unwrap_or_else(|| format!("Steam {id}"));
         return Identity {
             key: format!("steam:{id}"),
@@ -649,6 +657,10 @@ fn steam_name(id: u32) -> Option<String> {
 
 fn read_steam_name(id: u32) -> Option<String> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    read_steam_name_in(&home, id)
+}
+
+fn read_steam_name_in(home: &std::path::Path, id: u32) -> Option<String> {
     let file = format!("appmanifest_{id}.acf");
     let candidates = [
         home.join(".local/share/Steam/steamapps").join(&file),
@@ -848,5 +860,79 @@ mod tests {
         let a = resolve(facts("worker", "/opt/a/worker", ""));
         let b = resolve(facts("worker", "/opt/b/worker", ""));
         assert_ne!(a.key, b.key);
+    }
+
+    #[test]
+    fn resolve_with_steam_uses_injected_lookup_and_temp_acf_manifest() {
+        let dir = std::env::temp_dir().join(format!(
+            "ramdog-steam-acf-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let steamapps = dir.join(".local/share/Steam/steamapps");
+        std::fs::create_dir_all(&steamapps).unwrap();
+        std::fs::write(
+            steamapps.join("appmanifest_424242.acf"),
+            "\"appid\"\t\"424242\"\n\"name\"\t\"Hollow Knight™\"\n",
+        )
+        .unwrap();
+
+        let f = Facts {
+            name: "reaper",
+            exe_path: "/opt/steam/reaper",
+            cmdline: "reaper SteamLaunch AppId=424242",
+            steam_app_id: Some(424242),
+            ..Facts::default()
+        };
+        let id = resolve_with_steam(f, &|app_id| read_steam_name_in(&dir, app_id));
+        assert_eq!(id.key, "steam:424242");
+        assert_eq!(id.label, "Hollow Knight");
+        assert_eq!(id.kind, Kind::Game);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn versioned_installs_agent_children_and_venvs_group_consistently() {
+        use crate::procs::{Launcher, ProcInfo};
+        let mk = |name: &str, exe: &str, agent: Option<&str>| ProcInfo {
+            name: name.into(),
+            name_lower: name.to_lowercase(),
+            exe_path: exe.into(),
+            launcher: Launcher {
+                agent: agent.map(str::to_string),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let claude_a = mk("claude", "/home/lho/.local/share/mise/installs/claude/latest/claude", None);
+        let claude_b = mk("claude", "/home/lho/.local/share/mise/installs/claude/2.1.261/claude", None);
+        let codex_a = mk("codex", "/home/lho/.local/share/mise/installs/codex/latest/bin/codex", None);
+        let codex_b = mk("codex", "/usr/lib/chatgpt/resources/codex", None);
+        assert_eq!(of(&claude_a).key, "app:claude");
+        assert_eq!(of(&claude_a).key, of(&claude_b).key);
+        assert_eq!(of(&claude_a).label, "Claude");
+        assert_eq!(of(&codex_a).key, "app:codex");
+        assert_eq!(of(&codex_a).key, of(&codex_b).key);
+        assert_eq!(of(&codex_a).label, "Codex");
+
+        let node = mk("node", "/home/lho/.local/share/mise/installs/node/26/bin/node", Some("Claude Code"));
+        assert_eq!(of(&node).key, "app:claude");
+
+        let venv_a = mk("python3", "/home/lho/proj-a/.venv/bin/python3", None);
+        let venv_b = mk("python3", "/home/lho/proj-b/.venv/bin/python3", None);
+        assert_eq!(of(&venv_a).key, "project:proj-a");
+        assert_ne!(of(&venv_a).key, of(&venv_b).key);
+
+        #[cfg(unix)]
+        {
+            let upper = mk("worker", "/opt/A/worker", None);
+            let lower = mk("worker", "/opt/a/worker", None);
+            assert_ne!(of(&upper).key, of(&lower).key);
+        }
     }
 }

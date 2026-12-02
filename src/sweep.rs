@@ -19,6 +19,7 @@ use crate::categories::Category;
 use crate::config::Locale;
 use crate::identity::{self, Kind};
 use crate::kit::{fmt_age, fmt_bytes, fmt_bytes_short, launcher_label, AddonAction, MUTED};
+use crate::process_graph::{self, Instance, ProcessGraph};
 use crate::procs::ProcInfo;
 
 /// CPU (todos os núcleos = 100%) acima disso conta como uso. 0,5% de 16 núcleos é ~8% de
@@ -47,27 +48,6 @@ const SAVE_SECS: u64 = 60;
 /// Restart mais longo que isso descarta o que foi visto: com o RamDog fechado ninguém
 /// olhou, e contar a lacuna como silêncio inventaria "parado há".
 const MAX_GAP: i64 = 15 * 60;
-
-/// Intermediários que não contam como "o app pai": o shell entre o terminal e o agente.
-const THIN: &[&str] = &[
-    "bash",
-    "zsh",
-    "fish",
-    "sh",
-    "dash",
-    "sudo",
-    "env",
-    "nohup",
-    "setsid",
-    "uwsm-app",
-    "systemd-run",
-    "script",
-    "timeout",
-    "npm",
-    "npx",
-    "pnpm",
-    "uv",
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
@@ -281,29 +261,6 @@ fn is_busy(p: &ProcInfo) -> bool {
     p.cpu_pct + p.cpu_children_pct >= BUSY_CPU || p.disk_bps >= BUSY_DISK || p.gpu_pct >= BUSY_GPU
 }
 
-fn base_name(p: &ProcInfo) -> &str {
-    p.name_lower.strip_suffix(".exe").unwrap_or(&p.name_lower)
-}
-
-/// PID no fim do nome da scope (`app-maestri\x2dapp-1118925.scope`): quem a criou.
-/// Scope do uwsm termina em hexa aleatório de 8 dígitos, acima do pid_max, e não casa.
-fn scope_pid(unit: &str) -> Option<u32> {
-    let (_, tail) = unit.strip_suffix(".scope")?.rsplit_once('-')?;
-    if tail.is_empty() || tail.len() > 7 || !tail.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    tail.parse().ok()
-}
-
-fn is_service(p: &ProcInfo) -> Option<String> {
-    let unit = p.launcher.unit.as_deref()?;
-    if unit.ends_with(".service") && !unit.starts_with("app-") {
-        Some(p.launcher.unit_label().unwrap_or_else(|| unit.to_string()))
-    } else {
-        None
-    }
-}
-
 /// Pasta de trabalho formatada com `~`, vinda do `ProcInfo` amostrado.
 fn format_cwd(cwd: Option<&str>) -> Option<String> {
     let path = std::path::Path::new(cwd?);
@@ -316,361 +273,43 @@ fn format_cwd(cwd: Option<&str>) -> Option<String> {
     Some(shown)
 }
 
-/// Nome do programa: o script quando o binário é um runtime (`node …/chrome-devtools-axi/…`).
-fn program_label(p: &ProcInfo) -> String {
-    let base = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
-    let exe = base(&p.exe_path);
-    let exe = if exe.is_empty() { p.name.clone() } else { exe };
-    let runtime = ["node", "bun", "deno", "python", "python3", "java"]
-        .iter()
-        .any(|r| exe == *r || exe.starts_with(&format!("{r}.")));
-    if runtime {
-        let script = p
-            .cmdline
-            .split_whitespace()
-            .skip(1)
-            .find(|a| !a.starts_with('-'));
-        if let Some(script) = script {
-            if let Some((_, rest)) = script.rsplit_once("node_modules/") {
-                let pkg = if rest.starts_with('@') {
-                    rest.splitn(3, '/').take(2).collect::<Vec<_>>().join("/")
-                } else {
-                    rest.split('/').next().unwrap_or(rest).to_string()
-                };
-                return pkg;
-            }
-            return format!("{exe} {}", base(script));
-        }
-    }
-    exe
-}
-
-struct Inst {
-    root: usize,
-    members: Vec<usize>,
-    kind: Kind,
-    label: String,
-    protected: bool,
-    thin: bool,
-    /// Instâncias filhas (índices em `insts`).
-    kids: Vec<usize>,
-    parent: Option<usize>,
-    idle: u64,
-    unfocused: Option<u64>,
-    observed: u64,
-    window: bool,
-    /// CPU da vida inteira dos membros, em segundos.
-    cpu_secs: f64,
-}
-
-/// Instâncias e quem está acima de quem. Base comum da Faxina e do Calor: as duas
-/// precisam saber se quem abriu um processo ainda está vivo.
-struct Graph<'a> {
-    procs: &'a [ProcInfo],
-    by_pid: HashMap<u32, usize>,
-    ids: Vec<identity::Identity>,
-    insts: Vec<Inst>,
-    inst_of: Vec<usize>,
-    /// Processo mais antigo vivo de cada unit: o principal dela. Quem mais estiver no
-    /// cgroup só herdou a unit de quem o abriu (o agente que rodava dentro do serviço).
-    unit_main: HashMap<&'a str, usize>,
-}
-
-impl<'a> Graph<'a> {
-    fn build(
-        procs: &'a [ProcInfo],
-        act: &dyn Fn(&ProcInfo) -> Act,
-        locked: &dyn Fn(&ProcInfo) -> bool,
-        cat: &dyn Fn(u32) -> Category,
-    ) -> Self {
-        let by_pid: HashMap<u32, usize> =
-            procs.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
-        let ids: Vec<identity::Identity> = procs.iter().map(identity::of).collect();
-
-        // Raiz de cada processo: sobe enquanto o pai tem a mesma identidade.
-        let root_of = |mut i: usize| -> usize {
-            for _ in 0..64 {
-                let Some(&pi) = by_pid.get(&procs[i].ppid) else {
-                    break;
-                };
-                if procs[i].ppid == 0 || ids[pi].key != ids[i].key {
-                    break;
-                }
-                i = pi;
-            }
-            i
-        };
-        let mut inst_of: Vec<usize> = vec![usize::MAX; procs.len()];
-        let mut insts: Vec<Inst> = Vec::new();
-        let mut by_root: HashMap<usize, usize> = HashMap::new();
-        for i in 0..procs.len() {
-            let r = root_of(i);
-            let n = *by_root.entry(r).or_insert_with(|| {
-                let rp = &procs[r];
-                insts.push(Inst {
-                    root: r,
-                    members: Vec::new(),
-                    kind: ids[r].kind,
-                    label: ids[r].label.clone(),
-                    protected: rp.pid <= 2 || cat(rp.pid) == Category::System,
-                    thin: THIN.contains(&base_name(rp)),
-                    kids: Vec::new(),
-                    parent: None,
-                    idle: u64::MAX,
-                    unfocused: None,
-                    observed: 0,
-                    window: false,
-                    cpu_secs: 0.0,
-                });
-                insts.len() - 1
-            });
-            inst_of[i] = n;
-            let p = &procs[i];
-            let a = act(p);
-            let it = &mut insts[n];
-            it.members.push(i);
-            it.protected |= locked(p);
-            it.idle = it.idle.min(a.idle);
-            it.unfocused = match (it.unfocused, a.unfocused) {
-                (Some(x), Some(y)) => Some(x.min(y)),
-                (x, y) => x.or(y),
-            };
-            it.observed = it.observed.max(a.observed);
-            it.window |= p.has_window;
-            #[cfg(target_os = "linux")]
-            {
-                it.cpu_secs += p.cpu_secs;
-            }
-        }
-        for n in 0..insts.len() {
-            let rp = &procs[insts[n].root];
-            if let Some(&pi) = by_pid.get(&rp.ppid).filter(|_| rp.ppid != 0) {
-                let parent = inst_of[pi];
-                if parent != n {
-                    insts[n].parent = Some(parent);
-                    insts[parent].kids.push(n);
-                }
-            }
-        }
-        let mut unit_main: HashMap<&str, usize> = HashMap::new();
-        for (i, p) in procs.iter().enumerate() {
-            let Some(unit) = p.launcher.unit.as_deref() else {
-                continue;
-            };
-            let e = unit_main.entry(unit).or_insert(i);
-            let cur = &procs[*e];
-            if (p.create_time, p.pid) < (cur.create_time, cur.pid) {
-                *e = i;
-            }
-        }
-        Self {
-            procs,
-            by_pid,
-            ids,
-            insts,
-            inst_of,
-            unit_main,
-        }
-    }
-
-    /// Unit `.service` de que a instância é o processo principal. Um script largado dentro
-    /// do cgroup de um serviço não é o serviço: parar a unit não é o jeito de tirá-lo.
-    fn service_main(&self, n: usize) -> Option<String> {
-        let i = self.insts[n].root;
-        let rp = &self.procs[i];
-        let unit = rp.launcher.unit.as_deref()?;
-        if self.unit_main.get(unit) != Some(&i) {
-            return None;
-        }
-        is_service(rp)
-    }
-
-    /// O app de verdade acima da instância, pulando shells.
-    fn real_parent(&self, n: usize) -> Option<usize> {
-        let mut cur = self.insts[n].parent;
-        for _ in 0..32 {
-            let c = cur?;
-            if self.insts[c].protected {
-                return None;
-            }
-            if !self.insts[c].thin {
-                return Some(c);
-            }
-            cur = self.insts[c].parent;
-        }
-        None
-    }
-
-    /// Primeiro pai que não é shell fino, protegido ou não: quem abriu.
-    fn opener(&self, n: usize) -> Option<usize> {
-        let mut cur = self.insts[n].parent;
-        for _ in 0..32 {
-            let c = cur?;
-            if self.insts[c].protected || !self.insts[c].thin {
-                return Some(c);
-            }
-            cur = self.insts[c].parent;
-        }
-        None
-    }
-
-    /// Largado: subindo pelos shells, o primeiro pai de verdade é o init ou o systemd do
-    /// usuário, ou seja, o terminal/agente que abriu já morreu e o kernel reparentou.
-    /// Quantos shells houver no meio não importa (`systemd → bash → bash → python3`).
-    fn detached(&self, n: usize) -> bool {
-        let mut cur = self.insts[n].parent;
-        for _ in 0..32 {
-            let Some(c) = cur else { return true };
-            let r = &self.procs[self.insts[c].root];
-            if r.pid == 1 || base_name(r) == "systemd" {
-                return true;
-            }
-            if self.insts[c].protected || !self.insts[c].thin {
-                return false;
-            }
-            cur = self.insts[c].parent;
-        }
-        false
-    }
-
-    /// A instância é o app pra quem a unit foi criada: Brave na `app-...-<PID do Brave>.scope`,
-    /// Sussurro na scope que o Hyprland abriu pra ele, Sonora no `app-sonora@autostart.service`.
-    /// Ficar pendurado no systemd do usuário é o normal de app aberto pela sessão.
-    fn session_app(&self, n: usize) -> bool {
-        let it = &self.insts[n];
-        let Some(unit) = self.procs[it.root].launcher.unit.as_deref() else {
-            return false;
-        };
-        // Scope com o PID de quem a criou no nome: se ele vive, ou é esta instância ou é
-        // outro app (o Maestri) de quem esta escapou.
-        if let Some(&i) = scope_pid(unit).and_then(|pid| self.by_pid.get(&pid)) {
-            return self.inst_of[i] == n;
-        }
-        self.unit_main
-            .get(unit)
-            .is_some_and(|&i| self.inst_of[i] == n)
-    }
-
-    /// Largado de verdade: quem abriu saiu e a instância caiu na unit de outro (o terminal
-    /// ou agente morto), em vez de ser o app que a sessão abriu.
-    fn left_behind(&self, n: usize) -> bool {
-        self.detached(n) && !self.session_app(n)
-    }
-
-    /// Índices dos processos da instância e de tudo abaixo dela, sem os protegidos.
-    fn subtree(&self, n: usize) -> Vec<usize> {
-        let mut out = Vec::new();
-        let mut stack = vec![n];
-        let mut guard = 0;
-        while let Some(c) = stack.pop() {
-            guard += 1;
-            if guard > 4096 {
-                break;
-            }
-            if self.insts[c].protected {
-                continue;
-            }
-            out.extend(self.insts[c].members.iter().copied());
-            stack.extend(self.insts[c].kids.iter().copied());
-        }
-        out
-    }
-}
-
-/// De quem é uma instância, olhando pra cima.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Owner {
-    /// Sistema, o próprio RamDog ou algo que o usuário travou.
-    Protected,
-    /// Processo principal de uma unit `.service`: `unit` crua e o rótulo de mostrar.
-    Service { unit: String, label: String },
-    /// Quem abriu já saiu: acima só há shells e o systemd.
-    Detached,
-    /// Pendurado no systemd, mas é o app que a sessão abriu (Hyprland, autostart).
-    Session,
-    /// Tem dono vivo acima (terminal, agente, app). O rótulo dele, quando conhecido.
-    Owned(Option<String>),
-}
-
-/// Uma instância vista pelo Calor: dono, janela e o que sai se matar.
-#[derive(Clone, Debug)]
-pub struct Lineage {
-    pub pid: u32,
-    pub create_time: i64,
-    pub label: String,
-    pub kind: Kind,
-    pub owner: Owner,
-    /// Algum membro tem janela.
-    pub window: bool,
-    /// A raiz é um CLI de agente (Claude, Codex, jcode): sessão viva, não sobra.
-    pub agent_cli: bool,
-    pub members: Vec<u32>,
-    /// A instância e tudo abaixo dela, sem os protegidos.
-    pub kill: Vec<u32>,
-    /// CPU da vida inteira dos membros, em segundos.
-    pub cpu_secs: f64,
-}
-
-/// Dono de cada instância. Mesma regra de "largado" que a Faxina usa.
-pub fn lineage(
-    procs: &[ProcInfo],
-    locked: &dyn Fn(&ProcInfo) -> bool,
-    cat: &dyn Fn(u32) -> Category,
-) -> Vec<Lineage> {
-    let g = Graph::build(procs, &|_| Act::default(), locked, cat);
-    (0..g.insts.len())
-        .map(|n| {
-            let it = &g.insts[n];
-            let rp = &procs[it.root];
-            let owner = if it.protected {
-                Owner::Protected
-            } else if let Some(label) = g.service_main(n) {
-                Owner::Service {
-                    unit: rp.launcher.unit.clone().unwrap_or_default(),
-                    label,
-                }
-            } else if g.left_behind(n) {
-                Owner::Detached
-            } else if g.detached(n) {
-                Owner::Session
-            } else {
-                Owner::Owned(g.opener(n).map(|c| g.insts[c].label.clone()))
-            };
-            Lineage {
-                pid: rp.pid,
-                create_time: rp.create_time,
-                label: it.label.clone(),
-                kind: it.kind,
-                owner,
-                window: it.window,
-                agent_cli: identity::is_agent_cli(rp),
-                members: it.members.iter().map(|&i| procs[i].pid).collect(),
-                kill: g.subtree(n).into_iter().map(|i| procs[i].pid).collect(),
-                cpu_secs: it.cpu_secs,
-            }
-        })
-        .collect()
-}
-
-/// Classifica as instâncias. Função pura: o `Sweep` só fornece a atividade observada.
-pub fn classify(
-    procs: &[ProcInfo],
+/// Classifica as instâncias sobre um `ProcessGraph` já construído.
+pub fn classify_with_graph(
+    g: &ProcessGraph<'_>,
     act: &dyn Fn(&ProcInfo) -> Act,
     mem: &dyn Fn(&ProcInfo) -> u64,
-    locked: &dyn Fn(&ProcInfo) -> bool,
-    cat: &dyn Fn(u32) -> Category,
     keep: &BTreeSet<String>,
     now_ft: i64,
 ) -> (Vec<Row>, usize) {
-    let g = Graph::build(procs, act, locked, cat);
-    let (by_pid, ids, insts) = (&g.by_pid, &g.ids, &g.insts);
+    let procs = g.procs();
+    let by_pid = &g.index.by_pid;
+    let ids = &g.ids;
+    let insts = &g.insts;
+
+    // Aggregate per-instance observed activity from member processes.
+    let mut inst_idle = vec![u64::MAX; insts.len()];
+    let mut inst_unfocused: Vec<Option<u64>> = vec![None; insts.len()];
+    let mut inst_observed = vec![0u64; insts.len()];
+    for (n, it) in insts.iter().enumerate() {
+        for &i in &it.members {
+            let a = act(&procs[i]);
+            inst_idle[n] = inst_idle[n].min(a.idle);
+            inst_unfocused[n] = match (inst_unfocused[n], a.unfocused) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            };
+            inst_observed[n] = inst_observed[n].max(a.observed);
+        }
+    }
 
     // Uso da subárvore: um terminal com um build rodando dentro está em uso.
     let mut sub_idle = vec![u64::MAX; insts.len()];
     let mut sub_unfocused: Vec<Option<u64>> = vec![None; insts.len()];
     fn walk(
         n: usize,
-        insts: &[Inst],
+        insts: &[Instance],
+        inst_idle: &[u64],
+        inst_unf: &[Option<u64>],
         idle: &mut [u64],
         unf: &mut [Option<u64>],
         depth: usize,
@@ -678,11 +317,11 @@ pub fn classify(
         if idle[n] != u64::MAX {
             return (idle[n], unf[n]);
         }
-        let mut i = insts[n].idle;
-        let mut u = insts[n].unfocused;
+        let mut i = inst_idle[n];
+        let mut u = inst_unf[n];
         if depth < 64 {
             for &k in &insts[n].kids {
-                let (ki, ku) = walk(k, insts, idle, unf, depth + 1);
+                let (ki, ku) = walk(k, insts, inst_idle, inst_unf, idle, unf, depth + 1);
                 i = i.min(ki);
                 u = match (u, ku) {
                     (Some(x), Some(y)) => Some(x.min(y)),
@@ -695,12 +334,20 @@ pub fn classify(
         (i, u)
     }
     for n in 0..insts.len() {
-        walk(n, insts, &mut sub_idle, &mut sub_unfocused, 0);
+        walk(
+            n,
+            insts,
+            &inst_idle,
+            &inst_unfocused,
+            &mut sub_idle,
+            &mut sub_unfocused,
+            0,
+        );
     }
 
     let real_parent = |n: usize| g.real_parent(n);
     let recently_used = |n: usize| {
-        insts[n].idle < RECENT_BUSY || insts[n].unfocused.is_some_and(|u| u < RECENT_FOCUS)
+        inst_idle[n] < RECENT_BUSY || inst_unfocused[n].is_some_and(|u| u < RECENT_FOCUS)
     };
 
     let mut verdict: Vec<Option<(Tier, Why)>> = vec![None; insts.len()];
@@ -734,12 +381,12 @@ pub fn classify(
             )?;
             Some((pt, en))
         });
-        let unfocused = sub_unfocused[n].unwrap_or(it.observed);
+        let unfocused = sub_unfocused[n].unwrap_or(inst_observed[n]);
         let age = ((now_ft - rp.create_time).max(0) / 10_000_000) as u64;
         let avg_cores = it.cpu_secs / age.max(1) as f64;
         let runaway = age >= RUNAWAY_AGE
             && avg_cores >= RUNAWAY_CORES
-            && it.idle < 60
+            && inst_idle[n] < 60
             && !it.window
             // Só o principal da unit é serviço: script largado no cgroup dela não se salva.
             && g.service_main(n).is_none()
@@ -765,7 +412,7 @@ pub fn classify(
             real_parent(n).filter(|&p| it.kind != Kind::Agent && recently_used(p))
         {
             (Tier::Keep, Why::HelperOf(insts[p].label.clone()))
-        } else if let Some(unit) = is_service(rp) {
+        } else if let Some(unit) = process_graph::is_service(rp) {
             (Tier::Keep, Why::Service(unit))
         } else if let Some(agent) = rp
             .launcher
@@ -790,15 +437,15 @@ pub fn classify(
         } else if it.window {
             if unfocused >= UNFOCUSED {
                 (Tier::Maybe, Why::Unfocused(unfocused))
-            } else if it.observed < UNFOCUSED {
-                (Tier::Keep, Why::Watching(it.observed))
+            } else if inst_observed[n] < UNFOCUSED {
+                (Tier::Keep, Why::Watching(inst_observed[n]))
             } else {
                 (Tier::Keep, Why::Focused(unfocused))
             }
         } else if sub_idle[n] >= IDLE_HIDDEN {
             (Tier::Maybe, Why::IdleHidden(sub_idle[n]))
-        } else if it.observed < IDLE_HIDDEN {
-            (Tier::Keep, Why::Watching(it.observed))
+        } else if inst_observed[n] < IDLE_HIDDEN {
+            (Tier::Keep, Why::Watching(inst_observed[n]))
         } else {
             (Tier::Keep, Why::Busy(sub_idle[n]))
         };
@@ -869,7 +516,7 @@ pub fn classify(
         // é o programa (o daemon do adb, um servidor MCP).
         let spawned = rp.launcher.agent_pid.is_some_and(|a| a != rp.pid);
         let label = if it.kind == Kind::Agent && spawned && !identity::is_agent_cli(rp) {
-            program_label(rp)
+            process_graph::program_label(rp)
         } else {
             it.label.clone()
         };
@@ -889,6 +536,21 @@ pub fn classify(
     }
     rows.sort_by_key(|r| std::cmp::Reverse(r.ram));
     (rows, protected)
+}
+
+/// Standalone helper that builds a `ProcessGraph` and classifies instances.
+#[cfg(test)]
+pub fn classify(
+    procs: &[ProcInfo],
+    act: &dyn Fn(&ProcInfo) -> Act,
+    mem: &dyn Fn(&ProcInfo) -> u64,
+    locked: &dyn Fn(&ProcInfo) -> bool,
+    cat: &dyn Fn(u32) -> Category,
+    keep: &BTreeSet<String>,
+    now_ft: i64,
+) -> (Vec<Row>, usize) {
+    let g = ProcessGraph::build(procs, locked, cat);
+    classify_with_graph(&g, act, mem, keep, now_ft)
 }
 
 impl Sweep {
@@ -917,14 +579,10 @@ impl Sweep {
         }
     }
 
-    /// Chamado a cada amostra, com a aba aberta ou não: é o que mede "parado há".
-    pub fn observe(
-        &mut self,
-        procs: &[ProcInfo],
-        mem: &dyn Fn(&ProcInfo) -> u64,
-        locked: &dyn Fn(&ProcInfo) -> bool,
-        cat: &dyn Fn(u32) -> Category,
-    ) {
+    /// Chamado a cada amostra, com a aba aberta ou não: recebe o `ProcessGraph` construído
+    /// uma única vez por amostra.
+    pub fn observe(&mut self, graph: &ProcessGraph<'_>, mem: &dyn Fn(&ProcInfo) -> u64) {
+        let procs = graph.procs();
         let now = unix_now();
         let live: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
         self.seen.retain(|pid, _| live.contains(pid));
@@ -968,7 +626,7 @@ impl Sweep {
         if self.born.elapsed().as_secs() < 6 {
             return;
         }
-        let (rows, protected) = classify(procs, &act, mem, locked, cat, &self.keep, now_ft);
+        let (rows, protected) = classify_with_graph(graph, &act, mem, &self.keep, now_ft);
         self.rows = rows;
         self.protected = protected;
         let alive: HashSet<&str> = self.rows.iter().map(|r| r.key.as_str()).collect();
@@ -1569,10 +1227,10 @@ mod tests {
         assert!(!runaway(11), "app aberto pelo Hyprland");
         assert!(runaway(21), "escapou do Maestri vivo");
         assert!(runaway(31), "sobrou do Maestri morto");
-        let lin = lineage(&procs, &|p| p.pid == 1, &|_| Category::Other);
+        let lin = process_graph::lineage(&procs, &|p| p.pid == 1, &|_| Category::Other);
         let of = |pid: u32| lin.iter().find(|l| l.members.contains(&pid)).unwrap();
-        assert_eq!(of(10).owner, Owner::Session);
-        assert_eq!(of(31).owner, Owner::Detached);
+        assert_eq!(of(10).owner, process_graph::Owner::Session);
+        assert_eq!(of(31).owner, process_graph::Owner::Detached);
     }
 
     #[test]
@@ -1591,17 +1249,17 @@ mod tests {
             proc(51, 50, "python3"),
             svc,
         ];
-        let lin = lineage(&procs, &|p| p.pid == 1, &|_| Category::Other);
+        let lin = process_graph::lineage(&procs, &|p| p.pid == 1, &|_| Category::Other);
         let of = |pid: u32| lin.iter().find(|l| l.members.contains(&pid)).unwrap();
-        assert_eq!(of(1).owner, Owner::Protected);
+        assert_eq!(of(1).owner, process_graph::Owner::Protected);
         assert!(
-            matches!(of(12).owner, Owner::Owned(Some(_))),
+            matches!(of(12).owner, process_graph::Owner::Owned(Some(_))),
             "{:?}",
             of(12).owner
         );
-        assert_eq!(of(51).owner, Owner::Detached);
+        assert_eq!(of(51).owner, process_graph::Owner::Detached);
         assert!(
-            matches!(of(40).owner, Owner::Service { ref unit, .. } if unit == "hermes-gateway.service")
+            matches!(of(40).owner, process_graph::Owner::Service { ref unit, .. } if unit == "hermes-gateway.service")
         );
         assert!(of(10).window);
         assert!(of(50).kill.contains(&51), "matar o shell leva o script");

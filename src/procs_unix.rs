@@ -67,6 +67,7 @@ struct StaticInfo {
     exe_path: String,
     cmdline: String,
     uid: Option<u32>,
+    cwd: Option<String>,
     launcher: super::Launcher,
 }
 
@@ -249,6 +250,7 @@ impl Sampler {
         self.last_at = Some(now);
         let uptime = read_uptime_secs_in(&self.procfs);
         let own = std::process::id();
+        let own_uid = unsafe { libc::geteuid() };
         let Ok(dir) = std::fs::read_dir(&self.procfs.proc_root) else {
             return Vec::new();
         };
@@ -258,7 +260,6 @@ impl Sampler {
                 continue;
             };
             let path = entry.path();
-            let uid = entry.metadata().ok().map(|m| m.uid());
             let Ok(stat_text) = std::fs::read_to_string(path.join("stat")) else {
                 continue;
             };
@@ -275,22 +276,19 @@ impl Sampler {
                 Some(m) => m,
                 None => (stat.vsize, stat.rss_pages.saturating_mul(self.page_size), 0),
             };
-            parsed.push((
-                RawProc {
-                    pid,
-                    stat,
-                    virt,
-                    rss,
-                    shared,
-                    io_bytes: read_io_bytes_in(&self.procfs, pid).unwrap_or(0),
-                },
-                uid,
-            ));
+            parsed.push(RawProc {
+                pid,
+                stat,
+                virt,
+                rss,
+                shared,
+                io_bytes: read_io_bytes_in(&self.procfs, pid).unwrap_or(0),
+            });
         }
 
         let candidates: Vec<_> = parsed
             .iter()
-            .map(|(p, _)| ((p.pid, p.stat.starttime), p.rss))
+            .map(|p| ((p.pid, p.stat.starttime), p.rss))
             .collect();
         let procfs = &self.procfs;
         refresh_cached_reads(
@@ -318,32 +316,32 @@ impl Sampler {
 
         let mut seen = HashMap::new();
         let mut out = Vec::with_capacity(parsed.len());
-        for (p, uid) in parsed {
+        for p in parsed {
             let key = (p.pid, p.stat.starttime);
             seen.insert(key, ());
             let st = self.statics.entry(key).or_insert_with(|| {
+                let uid = std::fs::metadata(self.procfs.proc_root.join(p.pid.to_string()))
+                    .ok()
+                    .map(|m| m.uid());
                 let cmdline = read_cmdline_in(&self.procfs, p.pid);
                 let exe = read_exe_in(&self.procfs, p.pid);
-                let lines = read_environ_in(&self.procfs, p.pid);
+                let cwd = if !exe.is_empty() && uid == Some(own_uid) {
+                    read_cwd_in(&self.procfs, p.pid)
+                } else {
+                    None
+                };
+                let lines = if uid == Some(own_uid) {
+                    read_environ_in(&self.procfs, p.pid)
+                } else {
+                    Vec::new()
+                };
                 let mut launcher = launcher_from_env_lines(&lines);
                 let (unit, user_unit) = read_cgroup_unit_in(&self.procfs, p.pid);
                 launcher.unit = unit;
                 launcher.user_unit = user_unit;
                 if launcher.steam_app_id.is_none() {
                     for hay in [cmdline.as_str(), exe.as_str()] {
-                        if let Some(id) = hay
-                            .split("compatdata/")
-                            .nth(1)
-                            .or_else(|| hay.split("rungameid/").nth(1))
-                            .and_then(|rest| {
-                                rest.chars()
-                                    .take_while(|c| c.is_ascii_digit())
-                                    .collect::<String>()
-                                    .parse()
-                                    .ok()
-                            })
-                            .filter(|n| *n > 0)
-                        {
+                        if let Some(id) = crate::identity::parse_steam_id(hay) {
                             launcher.steam_app_id = Some(id);
                             break;
                         }
@@ -353,10 +351,10 @@ impl Sampler {
                     exe_path: exe,
                     cmdline,
                     uid,
+                    cwd,
                     launcher,
                 }
             });
-            let cwd = read_cwd_in(&self.procfs, p.pid);
             let ticks = p.stat.utime.saturating_add(p.stat.stime);
             let child_ticks = p.stat.cutime.saturating_add(p.stat.cstime);
             let (cpu_raw, cpu_pct, cpu_children, disk_bps) = match self.live.get(&key) {
@@ -455,7 +453,7 @@ impl Sampler {
                 window_title: None,
                 window_class: None,
                 uid: st.uid,
-                cwd,
+                cwd: st.cwd.clone(),
                 launcher: st.launcher.clone(),
             });
         }

@@ -1,9 +1,8 @@
 //! Calor fora do Linux: a visão existe, mas explica que ainda não chegou.
-use crate::categories::Category;
 use crate::config::Locale;
 use crate::hwtemp::HwTemp;
 use crate::kit::AddonAction;
-use crate::procs::ProcInfo;
+use crate::process_graph::ProcessGraph;
 
 #[derive(Default)]
 pub struct Heat;
@@ -14,9 +13,7 @@ impl Heat {
     }
     pub fn observe(
         &mut self,
-        _procs: &[ProcInfo],
-        _locked: &dyn Fn(&ProcInfo) -> bool,
-        _cat: &dyn Fn(u32) -> Category,
+        _graph: &ProcessGraph<'_>,
         _auto: bool,
         _locale: Locale,
     ) -> Vec<AddonAction> {

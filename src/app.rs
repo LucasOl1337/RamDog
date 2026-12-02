@@ -14,7 +14,7 @@ use egui::{Align, Color32, Layout, Rect, RichText, Stroke, StrokeKind, TextureHa
 use egui_extras::{Column, TableBuilder, TableRow};
 
 use crate::boot::Boot;
-use crate::categories::{self, classify, is_critical, Category};
+use crate::categories::{classify, is_critical, Category};
 use crate::clean::Clean;
 use crate::config::{Config, Locale, MemMetric, Tool, ViewMode};
 use crate::drains::Drains;
@@ -30,6 +30,7 @@ use crate::kit::{
 use crate::knowledge;
 use crate::metrics::SysSample;
 use crate::pressure::{self, StealKind};
+use crate::process_graph::{self, ProcessGraph};
 use crate::procs::{self, KernelMem, MemStatus, ProcInfo};
 use crate::sampler::{self, SamplerHandle};
 use crate::screens::Screens;
@@ -582,27 +583,12 @@ impl App {
         }
         self.refresh_services();
         self.rebuild_indexes();
-        {
+        let evs = {
             let metric = self.cfg.mem_metric;
             let locked = &self.cfg.locked;
             let me = std::process::id();
             let cats = &self.cats;
-            self.sweep.observe(
-                &self.procs,
-                &|p| Self::metric_of(metric, p),
-                &|p| {
-                    is_critical(&p.name_lower, p.pid)
-                        || locked.contains(&p.name_lower)
-                        || p.pid == me
-                },
-                &|pid| cats.get(&pid).copied().unwrap_or(Category::Other),
-            );
-        }
-        {
-            let locked = &self.cfg.locked;
-            let me = std::process::id();
-            let cats = &self.cats;
-            let evs = self.heat.observe(
+            let graph = ProcessGraph::build(
                 &self.procs,
                 &|p| {
                     is_critical(&p.name_lower, p.pid)
@@ -610,11 +596,13 @@ impl App {
                         || p.pid == me
                 },
                 &|pid| cats.get(&pid).copied().unwrap_or(Category::Other),
-                self.cfg.heat_auto_kill,
-                self.cfg.locale,
             );
-            self.dispatch_addon_actions(evs);
-        }
+            self.sweep
+                .observe(&graph, &|p| Self::metric_of(metric, p));
+            self.heat
+                .observe(&graph, self.cfg.heat_auto_kill, self.cfg.locale)
+        };
+        self.dispatch_addon_actions(evs);
         self.row_cache.snapshot_changed();
         self.derived_dirty = true;
         self.take_select_request();
@@ -637,7 +625,7 @@ impl App {
             return;
         };
         let Some(p) = self.proc(pid) else { return };
-        let key = categories::group_key(p);
+        let key = identity::of(p).key;
         if self.cfg.mini {
             self.set_mini(false);
         }
@@ -927,301 +915,18 @@ impl App {
     /// (cmd, node, bash...). Se a cadeia morreu, cai na impressão digital do ambiente
     /// (Claude Code / Codex / Maestri...). Retorna (rótulo, pid clicável, dica, via_ambiente).
     fn origin_label(&self, p: &ProcInfo, locale: Locale) -> (String, Option<u32>, String, bool) {
-        let id = identity::of(p);
-        if matches!(
-            id.kind,
-            identity::Kind::Game | identity::Kind::Project | identity::Kind::Emulator
-        ) {
-            if let Some(origin) = id.origin {
-                let origin = launcher_label(origin, locale);
-                let mut tip = origin.clone();
-                if let Some(title) = &p.window_title {
-                    tip.push_str(&format!("\n{}: {title}", locale.text("janela", "window")));
-                }
-                return (origin, None, tip, true);
-            }
-        }
-        let l = &p.launcher;
-        let unit = l.unit_label().map(|u| launcher_label(u, locale));
-        let mut cur = p.ppid;
-        let mut chain: Vec<String> = Vec::new();
-        let mut guard = 0;
-        while cur != 0 && guard < 64 {
-            guard += 1;
-            let Some(a) = self.proc(cur) else { break };
-            // O systemd --user é pai de tudo que veio de `uwsm app`/`systemd-run`: como origem
-            // não diz nada. A unidade do cgroup (abaixo) diz.
-            if a.name_lower == "systemd" || a.pid == 1 {
-                break;
-            }
-            chain.push(format!("{} ({})", a.name, a.pid));
-            if !categories::is_generic_host(&a.name_lower) {
-                let mut tip = if chain.len() > 1 {
-                    format!(
-                        "{}\n{}",
-                        chain.iter().rev().cloned().collect::<Vec<_>>().join(" › "),
-                        locale.text("clique para selecionar", "click to select")
-                    )
-                } else {
-                    format!(
-                        "PID {} — {}",
-                        a.pid,
-                        locale.text("clique para selecionar o pai", "click to select the parent")
-                    )
-                };
-                // `devin (1896666)` dentro de `hermes-gateway.service`: o pai imediato é o
-                // devin, mas quem mandou foi o Hermes. Os dois aparecem.
-                let mut label = a.name.clone();
-                let redundant = |u: &str| {
-                    let (u, n) = (
-                        u.to_lowercase(),
-                        a.name_lower.trim_end_matches(": server").to_string(),
-                    );
-                    u.starts_with("desktop") || u.contains(&n) || n.contains(&u)
-                };
-                if let Some(u) = unit.as_deref().filter(|u| !redundant(u)) {
-                    label = format!("{label} · {u}");
-                }
-                if let Some(raw) = &l.unit {
-                    tip.push_str(&format!("\n{}: {raw}", locale.text("unidade", "unit")));
-                }
-                return (label, Some(a.pid), tip, false);
-            }
-            cur = a.ppid;
-        }
-        // Cadeia só de hosts genéricos ou interrompida: usa o ambiente herdado e o cgroup.
-        if !l.short().is_empty() {
-            let mut tip = if l.agent.is_some() || l.host.is_some() {
-                locale
-                    .text(
-                        "Deduzido das variáveis de ambiente herdadas",
-                        "Inferred from inherited environment variables",
-                    )
-                    .to_string()
-            } else {
-                locale
-                    .text(
-                        "Deduzido da unidade do systemd (cgroup) que contém o processo",
-                        "Inferred from the systemd unit (cgroup) containing the process",
-                    )
-                    .to_string()
-            };
-            if let Some(raw) = &l.unit {
-                tip.push_str(&format!("\n{}: {raw}", locale.text("unidade", "unit")));
-            }
-            if let Some(sid) = &l.session {
-                tip.push_str(&format!(" · {} {sid}", locale.text("sessão", "session")));
-            }
-            if let Some(apid) = l.agent_pid.filter(|x| self.proc(*x).is_some()) {
-                let an = self.proc(apid).map(|a| a.name.clone()).unwrap_or_default();
-                tip.push_str(&format!(
-                    "\n{an} (PID {apid}) — {}",
-                    locale.text("clique para selecionar", "click to select")
-                ));
-                return (
-                    format!("{} · {an}", l.agent.clone().unwrap_or_default()),
-                    Some(apid),
-                    tip,
-                    true,
-                );
-            }
-            if !chain.is_empty() {
-                tip.push_str(&format!(
-                    "\n{}: {}",
-                    locale.text("cadeia", "chain"),
-                    chain.iter().rev().cloned().collect::<Vec<_>>().join(" › ")
-                ));
-            } else if p.raw_ppid != 0 {
-                tip.push_str(&format!(
-                    "\n{} (PID {})",
-                    locale.text("pai já encerrado", "parent exited"),
-                    p.raw_ppid
-                ));
-            }
-            return (launcher_label(l.short(), locale), None, tip, true);
-        }
-        if let Some(pp) = self.proc(p.ppid) {
-            return (
-                pp.name.clone(),
-                Some(pp.pid),
-                format!(
-                    "PID {} — {}",
-                    pp.pid,
-                    locale.text("clique para selecionar o pai", "click to select the parent")
-                ),
-                false,
-            );
-        }
-        if p.raw_ppid != 0 {
-            (
-                format!(
-                    "(pid {} {})",
-                    p.raw_ppid,
-                    locale.text("encerrado", "exited")
-                ),
-                None,
-                String::new(),
-                false,
-            )
-        } else {
-            ("–".into(), None, String::new(), false)
-        }
+        let o = process_graph::origin_label(&|pid| self.proc(pid), p, locale);
+        (o.label, o.target_pid, o.tip, o.via_env)
     }
 
-    /// Coluna "Quem abriu": a cadeia de quem chamou quem, da raiz até o pai imediato.
-    ///
-    /// É o que responde "de onde saiu isso" sem ler 300 caracteres de argumentos: `foot ›
-    /// bash › claude` diz mais que `--type=utility --utility-sub-type=network`. A unidade do
-    /// systemd e o agente deduzido do ambiente entram na frente quando a cadeia não os mostra
-    /// (o `python` de `hermes-gateway.service` vira `Hermes (gateway) › python`).
-    ///
-    /// Devolve (texto da célula, tooltip, PID do pai imediato para o clique).
     fn invoker_of(&self, p: &ProcInfo) -> (String, String, Option<u32>) {
-        let locale = self.cfg.locale;
-        let mut chain: Vec<(String, u32)> = Vec::new();
-        let mut cur = p.ppid;
-        let mut guard = 0;
-        let mut from_desktop = false;
-        while cur != 0 && guard < 64 {
-            guard += 1;
-            let Some(a) = self.proc(cur) else { break };
-            if a.pid == 1 || a.name_lower == "systemd" {
-                break;
-            }
-            // O compositor/shell é a raiz de tudo que o usuário abriu; como "quem chamou"
-            // ele é ruído: `start-hyprland › Hyprland › foot › bash` vira `foot › bash`.
-            if is_desktop_shell(&a.name_lower) {
-                from_desktop = true;
-                break;
-            }
-            chain.push((a.name.clone(), a.pid));
-            cur = a.ppid;
-        }
-        chain.reverse();
-        let target = chain.last().map(|(_, pid)| *pid);
-        // `chromium › chromium › chromium` é um só chromium para quem lê.
-        let mut names: Vec<String> = Vec::new();
-        for (n, _) in &chain {
-            if names.last() != Some(n) {
-                names.push(n.clone());
-            }
-        }
-        let l = &p.launcher;
-        let mut tip = String::new();
-        let known = |what: &str| {
-            let w = what.to_lowercase();
-            let head = w
-                .split(|c: char| !c.is_alphanumeric())
-                .next()
-                .unwrap_or("")
-                .to_string();
-            let hit = |n: &str| {
-                let n = n.to_lowercase();
-                n == w || (head.len() >= 4 && (n.contains(&head) || head.contains(&n)))
-            };
-            hit(&p.name) || names.iter().any(|n| hit(n))
-        };
-        let mut prefix: Vec<String> = Vec::new();
-        if let Some(u) = l.unit_label().map(|u| launcher_label(u, locale)) {
-            // "desktop" (menu, atalho, `uwsm app`) só vale quando não há cadeia para mostrar.
-            let desktop = u.to_lowercase().starts_with("desktop");
-            if (!desktop || names.is_empty()) && !known(&u) {
-                prefix.push(u);
-            }
-        }
-        if let Some(a) = l.agent.as_deref().filter(|a| !known(a)) {
-            prefix.push(a.to_string());
-        }
-        if let Some(h) = l.host.as_deref().filter(|h| !known(h)) {
-            prefix.push(h.to_string());
-        }
-        let mut parts = prefix.clone();
-        if names.len() > 4 {
-            parts.push("…".into());
-            parts.extend(names[names.len() - 4..].iter().cloned());
-        } else {
-            parts.extend(names.iter().cloned());
-        }
-        let label = if parts.is_empty() {
-            if from_desktop {
-                "desktop".to_string()
-            } else if p.raw_ppid == 1
-                || self
-                    .proc(p.raw_ppid)
-                    .map(|a| a.name_lower == "systemd")
-                    .unwrap_or(false)
-            {
-                locale
-                    .text("sistema (systemd)", "system (systemd)")
-                    .to_string()
-            } else if p.raw_ppid != 0 {
-                match self.seen_names.get(&p.raw_ppid) {
-                    Some(n) if locale == Locale::Portuguese => format!("{n} (já saiu)"),
-                    Some(n) => format!("{n} (exited)"),
-                    None if locale == Locale::Portuguese => {
-                        format!("pai {} (já saiu)", p.raw_ppid)
-                    }
-                    None => format!("parent {} (exited)", p.raw_ppid),
-                }
-            } else {
-                "–".to_string()
-            }
-        } else {
-            parts.join(" › ")
-        };
-        if !chain.is_empty() {
-            tip.push_str(locale.text(
-                "Quem chamou quem, da raiz até este processo:\n",
-                "Who launched whom, from the root to this process:\n",
-            ));
-            for (n, pid) in &chain {
-                tip.push_str(&format!("  {n} ({pid})\n"));
-            }
-            tip.push_str(&format!(
-                "  {} ({})\n{}",
-                p.name,
-                p.pid,
-                locale.text("clique: selecionar o pai", "click: select the parent")
-            ));
-        } else if p.raw_ppid > 1 {
-            if locale == Locale::Portuguese {
-                tip.push_str(&format!(
-                    "O pai (PID {}) já saiu; a cadeia acima dele não dá para reconstruir.",
-                    p.raw_ppid
-                ));
-            } else {
-                tip.push_str(&format!(
-                    "The parent (PID {}) has exited; its ancestry cannot be reconstructed.",
-                    p.raw_ppid
-                ));
-            }
-        }
-        if let Some(raw) = &l.unit {
-            tip.push_str(&format!("\n{}: {raw}", locale.text("unidade", "unit")));
-        }
-        if let Some(a) = &l.agent {
-            tip.push_str(&format!("\n{}: {a}", locale.text("agente", "agent")));
-            if let Some(sid) = &l.session {
-                tip.push_str(&format!(" ({} {sid})", locale.text("sessão", "session")));
-            }
-        }
-        if let Some(cwd) = &l.init_cwd {
-            tip.push_str(&format!("\n{}: {cwd}", locale.text("projeto", "project")));
-        }
-        let cmd = if p.cmdline.is_empty() {
-            p.exe_path.as_str()
-        } else {
-            p.cmdline.as_str()
-        };
-        if !cmd.is_empty() {
-            let short: String = cmd.chars().take(400).collect();
-            tip.push_str(&format!(
-                "\n\n{}: {short}{}",
-                locale.text("comando", "command"),
-                if cmd.chars().count() > 400 { "…" } else { "" }
-            ));
-        }
-        (label, tip.trim_start_matches('\n').to_string(), target)
+        let inv = process_graph::invoker_of(
+            &|pid| self.proc(pid),
+            &self.seen_names,
+            p,
+            self.cfg.locale,
+        );
+        (inv.label, inv.tip, inv.target_pid)
     }
 
     fn ancestry(&self, pid: u32) -> Vec<u32> {
@@ -1713,7 +1418,7 @@ impl App {
         for pid in hits {
             let Some(p) = self.proc(pid) else { continue };
             by_key
-                .entry(categories::group_key(p))
+                .entry(identity::of(p).key)
                 .or_default()
                 .push(pid);
         }
@@ -4868,7 +4573,7 @@ impl App {
         let mut by_key: HashMap<String, Largest> = HashMap::new();
         for p in &self.procs {
             let key = if self.cfg.group_apps {
-                categories::group_key(p)
+                identity::of(p).key
             } else {
                 format!("pid:{}", p.pid)
             };
@@ -7459,28 +7164,6 @@ fn cmd_args(p: &ProcInfo, locale: Locale) -> String {
         .parent()
         .map(|d| d.display().to_string())
         .unwrap_or_else(|| p.exe_path.clone())
-}
-
-/// Compositor / shell do desktop: raiz de tudo que o usuário abriu pelo menu ou atalho.
-fn is_desktop_shell(name_lower: &str) -> bool {
-    matches!(
-        name_lower.strip_suffix(".exe").unwrap_or(name_lower),
-        "hyprland"
-            | "start-hyprland"
-            | "sway"
-            | "niri"
-            | "river"
-            | "gnome-shell"
-            | "gnome-session-b"
-            | "plasmashell"
-            | "kwin_wayland"
-            | "kwin_x11"
-            | "xfce4-session"
-            | "explorer"
-            | "finder"
-            | "loginwindow"
-            | "windowserver"
-    )
 }
 
 fn pid_still_same(pid: u32, _created: i64) -> bool {

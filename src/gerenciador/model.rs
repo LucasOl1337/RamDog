@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::categories::Category;
 use crate::identity;
+use crate::process_graph::ProcessIndex;
 use crate::procs::ProcInfo;
 
 /// Uma janela do compositor, reutilizada direto do `Snapshot`.
@@ -247,21 +248,8 @@ struct Acc {
 }
 
 pub fn build(inp: &Inputs<'_>) -> Vec<Entry> {
-    let idx: HashMap<u32, usize> = inp
-        .procs
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.pid, i))
-        .collect();
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for p in inp.procs {
-        if p.ppid != 0 && p.ppid != p.pid {
-            children.entry(p.ppid).or_default().push(p.pid);
-        }
-    }
-    for kids in children.values_mut() {
-        kids.sort_unstable();
-    }
+    let graph = ProcessIndex::build(inp.procs);
+    let idx = &graph.by_pid;
 
     // Donos de janela, na ordem das janelas. Um processo com três janelas é um dono só.
     let mut owners: Vec<u32> = Vec::new();
@@ -281,23 +269,8 @@ pub fn build(inp: &Inputs<'_>) -> Vec<Entry> {
     let mut claimed: HashSet<u32> = HashSet::new();
     let mut subtree_of: HashMap<u32, Vec<u32>> = HashMap::new();
     for &w in &owners {
-        let mut members = vec![w];
-        claimed.insert(w);
-        let mut queue = std::collections::VecDeque::from([w]);
-        let mut guard = 0;
-        while let Some(x) = queue.pop_front() {
-            guard += 1;
-            if guard > 100_000 {
-                break;
-            }
-            for &k in children.get(&x).map(Vec::as_slice).unwrap_or(&[]) {
-                if owner_set.contains(&k) || k == inp.me || !claimed.insert(k) {
-                    continue;
-                }
-                members.push(k);
-                queue.push_back(k);
-            }
-        }
+        let members =
+            graph.collect_subtree_bfs(w, &mut claimed, |k| owner_set.contains(&k) || k == inp.me);
         subtree_of.insert(w, members);
     }
 
@@ -406,23 +379,7 @@ pub fn build(inp: &Inputs<'_>) -> Vec<Entry> {
             continue;
         }
         let key = format!("bg:{}", identity::of(p).key);
-        let mut members = vec![p.pid];
-        claimed.insert(p.pid);
-        let mut queue = std::collections::VecDeque::from([p.pid]);
-        let mut guard = 0;
-        while let Some(x) = queue.pop_front() {
-            guard += 1;
-            if guard > 100_000 {
-                break;
-            }
-            for &k in children.get(&x).map(Vec::as_slice).unwrap_or(&[]) {
-                if k == inp.me || !claimed.insert(k) {
-                    continue;
-                }
-                members.push(k);
-                queue.push_back(k);
-            }
-        }
+        let members = graph.collect_subtree_bfs(p.pid, &mut claimed, |k| k == inp.me);
         rest.entry(key).or_default().extend(members);
     }
 
