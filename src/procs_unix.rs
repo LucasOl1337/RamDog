@@ -728,7 +728,13 @@ pub fn pid_matches(pid: u32, expected_create_time: i64) -> bool {
                 sysconf_positive(libc::_SC_CLK_TCK).max(1),
             )
         });
-        pid_matches_in(&ProcFs::system(), boot_time, clk_tck, pid, expected_create_time)
+        pid_matches_in(
+            &ProcFs::system(),
+            boot_time,
+            clk_tck,
+            pid,
+            expected_create_time,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1094,8 +1100,7 @@ fn parse_mm_stat(text: &str) -> (u64, u64) {
 /// Ficam de fora os de sistema (`/run`, credenciais), que o usuário não tem como limpar.
 #[cfg(target_os = "linux")]
 fn user_tmpfs_in(procfs: &ProcFs) -> Vec<(String, u64)> {
-    let mounts =
-        std::fs::read_to_string(procfs.proc_root.join("self/mounts")).unwrap_or_default();
+    let mounts = std::fs::read_to_string(procfs.proc_root.join("self/mounts")).unwrap_or_default();
     let mut out: Vec<(String, u64)> = Vec::new();
     for line in mounts.lines() {
         let mut it = line.split_whitespace();
@@ -1603,7 +1608,13 @@ mod tests {
 
         // Helper to write a valid /proc/<pid>/stat line.
         // Fields after (comm): state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads itrealvalue starttime vsize rss
-        let write_stat = |pid: u32, comm: &str, state: char, ppid: u32, utime: u64, cutime: u64, starttime: u64| {
+        let write_stat = |pid: u32,
+                          comm: &str,
+                          state: char,
+                          ppid: u32,
+                          utime: u64,
+                          cutime: u64,
+                          starttime: u64| {
             let line = format!(
                 "{pid} ({comm}) {state} {ppid} {pid} 1 0 -1 0 0 0 0 0 {utime} 0 {cutime} 0 20 0 4 0 {starttime} 4096000 1000\n"
             );
@@ -1624,7 +1635,11 @@ mod tests {
             "0::/user.slice/user-1000.slice/user@1000.service/app.slice/my-app.service\n",
         )
         .unwrap();
-        std::fs::write(proc_root.join("100/io"), "read_bytes: 1024\nwrite_bytes: 2048\n").unwrap();
+        std::fs::write(
+            proc_root.join("100/io"),
+            "read_bytes: 1024\nwrite_bytes: 2048\n",
+        )
+        .unwrap();
         std::fs::write(proc_root.join("100/fd/0"), "").unwrap();
         std::fs::write(proc_root.join("100/fd/1"), "").unwrap();
         let _ = symlink("/usr/bin/node", proc_root.join("100/exe"));
@@ -1707,7 +1722,13 @@ mod tests {
         let boot_time = 1_700_000_000;
         let expected = unix_to_filetime(boot_time + 5);
         assert!(pid_matches_in(&procfs, boot_time, 100, 42, expected));
-        assert!(!pid_matches_in(&procfs, boot_time, 100, 42, expected + 10_000_000));
+        assert!(!pid_matches_in(
+            &procfs,
+            boot_time,
+            100,
+            42,
+            expected + 10_000_000
+        ));
         assert!(!pid_matches_in(&procfs, boot_time, 100, 99, expected));
         assert!(pid_matches_in(&procfs, boot_time, 100, 42, 0));
         let _ = std::fs::remove_dir_all(&root);

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Only a completed successful push build of the exact commit qualifies for tagging.
+set -eu
+result=$(gh run list --workflow release.yml --branch main --event push --commit "$1" \
+  --limit 1 --json conclusion --jq '.[0].conclusion // ""')
+[[ $result == success ]] || { echo 'A compilação desta revisão de main ainda não passou.' >&2; exit 1; }

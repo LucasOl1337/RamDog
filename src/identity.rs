@@ -909,9 +909,21 @@ mod tests {
             ..Default::default()
         };
 
-        let claude_a = mk("claude", "/home/lho/.local/share/mise/installs/claude/latest/claude", None);
-        let claude_b = mk("claude", "/home/lho/.local/share/mise/installs/claude/2.1.261/claude", None);
-        let codex_a = mk("codex", "/home/lho/.local/share/mise/installs/codex/latest/bin/codex", None);
+        let claude_a = mk(
+            "claude",
+            "/home/lho/.local/share/mise/installs/claude/latest/claude",
+            None,
+        );
+        let claude_b = mk(
+            "claude",
+            "/home/lho/.local/share/mise/installs/claude/2.1.261/claude",
+            None,
+        );
+        let codex_a = mk(
+            "codex",
+            "/home/lho/.local/share/mise/installs/codex/latest/bin/codex",
+            None,
+        );
         let codex_b = mk("codex", "/usr/lib/chatgpt/resources/codex", None);
         assert_eq!(of(&claude_a).key, "app:claude");
         assert_eq!(of(&claude_a).key, of(&claude_b).key);
@@ -920,7 +932,11 @@ mod tests {
         assert_eq!(of(&codex_a).key, of(&codex_b).key);
         assert_eq!(of(&codex_a).label, "Codex");
 
-        let node = mk("node", "/home/lho/.local/share/mise/installs/node/26/bin/node", Some("Claude Code"));
+        let node = mk(
+            "node",
+            "/home/lho/.local/share/mise/installs/node/26/bin/node",
+            Some("Claude Code"),
+        );
         assert_eq!(of(&node).key, "app:claude");
 
         let venv_a = mk("python3", "/home/lho/proj-a/.venv/bin/python3", None);

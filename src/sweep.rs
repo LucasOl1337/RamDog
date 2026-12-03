@@ -936,7 +936,9 @@ impl Sweep {
                     ui.add_sized(
                         [80.0, 18.0],
                         egui::Label::new(
-                            RichText::new(fmt_bytes_short(r.ram, locale)).monospace().size(12.5),
+                            RichText::new(fmt_bytes_short(r.ram, locale))
+                                .monospace()
+                                .size(12.5),
                         ),
                     )
                     .on_hover_text(locale.text(

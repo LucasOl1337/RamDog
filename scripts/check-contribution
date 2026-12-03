@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+cargo fmt -- --check
+python3 tests/test_release_gate.py
+python3 tests/test_installer.py
+cargo test --locked -- --test-threads=1

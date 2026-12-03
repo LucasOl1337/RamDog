@@ -24,6 +24,7 @@ if git show-ref --verify --quiet "refs/tags/$tag"; then
   exit 1
 fi
 gh auth status >/dev/null
+scripts/check-main-build "$(git rev-parse HEAD)"
 cargo test --locked -- --test-threads=1
 git tag -a "$tag" -m "RamDog $tag"
 git push origin "refs/tags/$tag"

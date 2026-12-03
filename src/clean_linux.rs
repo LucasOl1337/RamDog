@@ -526,9 +526,15 @@ fn done_msg(name: &str, freed: u64, removed: u64, failed: u64) -> String {
 
 fn done_msg_for(name: &str, freed: u64, removed: u64, failed: u64, locale: Locale) -> String {
     let mut s = if locale == Locale::Portuguese {
-        format!("{name}: {} liberados, {removed} itens", fmt_bytes(freed, locale))
+        format!(
+            "{name}: {} liberados, {removed} itens",
+            fmt_bytes(freed, locale)
+        )
     } else {
-        format!("{name}: {} freed, {removed} items", fmt_bytes(freed, locale))
+        format!(
+            "{name}: {} freed, {removed} items",
+            fmt_bytes(freed, locale)
+        )
     };
     if failed > 0 {
         let failed_text = if locale == Locale::Portuguese {

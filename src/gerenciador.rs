@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, Layout, Rect, RichText, Sense, Stroke, TextureHandle, Vec2};
 
-use crate::kit::{self, fmt_bytes_short, fmt_num};
 use crate::categories::{self, Category};
 use crate::config::{Config, Locale};
+use crate::kit::{self, fmt_bytes_short, fmt_num};
 use crate::metrics::SysSample;
 use crate::process_control::{CloseTracker, OsProcessControl, ProtectionPolicy};
 use crate::procs::{self, MemStatus, ProcInfo};
@@ -349,11 +349,7 @@ impl Gerenciador {
         let home = std::env::var("HOME").ok();
         let mem = |p: &ProcInfo| Some(mem_of(p));
         let protected = |p: &ProcInfo| policy.is_locked(p);
-        let cwd = |pid: u32| {
-            self.idx
-                .get(&pid)
-                .and_then(|&i| self.procs[i].cwd.clone())
-        };
+        let cwd = |pid: u32| self.idx.get(&pid).and_then(|&i| self.procs[i].cwd.clone());
         let app_name = |exe: &str, class: &str| app_name(exe, class);
         let mut entries = model::build(&model::Inputs {
             procs: &self.procs,
@@ -1219,7 +1215,9 @@ impl Gerenciador {
             let has_win = sel.as_ref().is_some_and(|e| !e.windows.is_empty());
             let closable = sel.as_ref().is_some_and(|e| !e.protected);
             let now = Instant::now();
-            let late = sel.as_ref().is_some_and(|e| self.closing.is_late(&e.key, now));
+            let late = sel
+                .as_ref()
+                .is_some_and(|e| self.closing.is_late(&e.key, now));
             if ui
                 .add_enabled(has_win, egui::Button::new(self.t("Mostrar", "Show")))
                 .on_hover_text(self.t("Enter ou duplo clique", "Enter or double-click"))

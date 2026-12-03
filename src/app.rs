@@ -278,13 +278,10 @@ impl App {
             let metric = self.cfg.mem_metric;
             let policy = ProtectionPolicy::new(&self.cfg.locked);
             let table = &self.table;
-            let graph = ProcessGraph::build(
-                table.procs(),
-                &|p| policy.is_locked(p),
-                &|pid| table.cat(pid),
-            );
-            self.sweep
-                .observe(&graph, &|p| metric_of(metric, p));
+            let graph = ProcessGraph::build(table.procs(), &|p| policy.is_locked(p), &|pid| {
+                table.cat(pid)
+            });
+            self.sweep.observe(&graph, &|p| metric_of(metric, p));
             self.heat
                 .observe(&graph, self.cfg.heat_auto_kill, self.cfg.locale)
         };
@@ -429,12 +426,8 @@ impl App {
     }
 
     fn invoker_of(&self, p: &ProcInfo) -> (String, String, Option<u32>) {
-        let inv = process_graph::invoker_of(
-            &|pid| self.proc(pid),
-            &self.seen_names,
-            p,
-            self.cfg.locale,
-        );
+        let inv =
+            process_graph::invoker_of(&|pid| self.proc(pid), &self.seen_names, p, self.cfg.locale);
         (inv.label, inv.tip, inv.target_pid)
     }
 
@@ -920,11 +913,7 @@ impl App {
                 let used = mem.used_phys();
                 let total = mem.total_phys.max(1);
                 let sub = if mem.swap_used >= GB {
-                    format!(
-                        "{} / {} +swap",
-                        fmt_gb(used, locale),
-                        fmt_gb(total, locale)
-                    )
+                    format!("{} / {} +swap", fmt_gb(used, locale), fmt_gb(total, locale))
                 } else {
                     format!("{} / {}", fmt_gb(used, locale), fmt_gb(total, locale))
                 };
