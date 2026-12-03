@@ -327,6 +327,17 @@ mod tests {
     }
 
     #[test]
+    fn invalid_disk_samples_are_not_idle_or_measured() {
+        for locale in [Locale::English, Locale::Portuguese] {
+            for sample in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+                assert_eq!(fmt_bps(sample, locale), "—");
+            }
+            assert_eq!(fmt_bps(0.0, locale), "0 KB/s");
+        }
+        assert_eq!(fmt_bps(1.5 * MB as f64, Locale::Portuguese), "1,5 MB/s");
+    }
+
+    #[test]
     fn launcher_label_translates_known_portuguese_tokens() {
         assert_eq!(launcher_label("projeto".into(), Locale::English), "project");
         assert_eq!(

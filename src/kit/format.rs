@@ -59,7 +59,10 @@ pub fn fmt_pct(p: f32, locale: Locale) -> String {
 }
 
 pub fn fmt_bps(bps: f64, locale: Locale) -> String {
-    let b = bps.max(0.0) as u64;
+    if !bps.is_finite() || bps < 0.0 {
+        return "—".into();
+    }
+    let b = bps as u64;
     if b >= GB {
         format!("{} GB/s", fmt_num(b as f64 / GB as f64, 2, locale))
     } else if b >= MB {

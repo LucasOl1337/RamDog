@@ -4659,3 +4659,14 @@ fn aggregate_memory_text(bytes: u64, complete: bool, locale: Locale) -> String {
         format!("≥ {}", fmt_bytes(bytes, locale))
     }
 }
+
+#[cfg(test)]
+mod reading_tests {
+    use super::*;
+
+    #[test]
+    fn partial_memory_is_a_lower_bound_even_when_zero() {
+        assert_eq!(aggregate_memory_text(0, false, Locale::English), "≥ 0.0 MB");
+        assert_eq!(aggregate_memory_text(0, true, Locale::Portuguese), "0,0 MB");
+    }
+}
