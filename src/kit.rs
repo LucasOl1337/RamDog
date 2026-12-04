@@ -193,7 +193,6 @@ pub fn launcher_label(label: String, locale: Locale) -> String {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn open_url(url: &str) {
     #[cfg(windows)]
     let _ = std::process::Command::new("cmd")
