@@ -13,6 +13,7 @@ use std::time::Instant;
 use egui::{Align, Color32, Layout, Rect, RichText, Stroke, StrokeKind, TextureHandle, Vec2};
 use egui_extras::{Column, TableBuilder, TableRow};
 
+use crate::ai_explain::{self, ExplainOutcome, SafeToClose};
 use crate::boot::Boot;
 use crate::categories::Category;
 use crate::clean::Clean;
@@ -23,8 +24,8 @@ use crate::hwtemp::HwTemp;
 use crate::identity;
 use crate::kit::{
     fmt_age, fmt_bps, fmt_bytes, fmt_bytes_short, fmt_gb, fmt_num, fmt_pct, launcher_label,
-    open_in_explorer, setup_style, AddonAction, ACCENT, ACCENT_BG, ACCENT_FG, BG, GB, LINE, MB,
-    MUTED, PANEL, SURFACE, SURFACE_HI, TEXT,
+    open_in_explorer, open_url, setup_style, AddonAction, ACCENT, ACCENT_BG, ACCENT_FG, BG, GB,
+    LINE, MB, MUTED, PANEL, SURFACE, SURFACE_HI, TEXT,
 };
 use crate::knowledge;
 use crate::metrics::SysSample;
@@ -38,6 +39,7 @@ use crate::signature::{self, SigInfo};
 use crate::sweep::Sweep;
 use crate::thermal::{self, Temp, Thermal};
 use crate::usage;
+use crate::vitrine;
 
 const ROW_H: f32 = 40.0;
 /// Avatar da linha (ícone ou inicial).
@@ -138,6 +140,11 @@ pub struct App {
     hist_gpu: VecDeque<f32>,
     hist_disk: VecDeque<f32>,
     show_prefs: bool,
+    show_about: bool,
+    ai_open: bool,
+    ai_loading: bool,
+    ai_rx: Option<std::sync::mpsc::Receiver<ExplainOutcome>>,
+    ai_outcome: Option<ExplainOutcome>,
     /// Super botão: janela de confirmação aberta e as linhas desmarcadas nela.
     purge_open: bool,
     purge_off: HashSet<String>,
@@ -215,6 +222,11 @@ impl App {
             hist_gpu: VecDeque::with_capacity(HIST_LEN),
             hist_disk: VecDeque::with_capacity(HIST_LEN),
             show_prefs: false,
+            show_about: false,
+            ai_open: false,
+            ai_loading: false,
+            ai_rx: None,
+            ai_outcome: None,
             purge_open: false,
             purge_off: HashSet::new(),
             logo: image::load_from_memory(include_bytes!("../assets/ramdog-256.png"))
@@ -2948,6 +2960,10 @@ impl eframe::App for App {
         // Fora do ingest: ele retorna cedo quando não há amostra nova, e a verificação
         // de assinatura chega no seu próprio ritmo.
         self.drain_sigs();
+        self.drain_ai();
+        if self.ai_loading {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
         if let Some((msg, err)) = self.modes.tick() {
             self.toast(msg, err);
         }
@@ -2965,10 +2981,11 @@ impl eframe::App for App {
         }
 
         // atalhos
-        let (del, shift, f5, esc) = ctx.input(|i| {
+        let (del, shift, f2, f5, esc) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Delete),
                 i.modifiers.shift,
+                i.key_pressed(egui::Key::F2),
                 i.key_pressed(egui::Key::F5),
                 i.key_pressed(egui::Key::Escape),
             )
@@ -2976,6 +2993,12 @@ impl eframe::App for App {
         if del && !ctx.wants_keyboard_input() {
             if let Some(pid) = self.selected {
                 self.request_kill(pid, shift);
+            }
+        }
+        if f2 && !ctx.wants_keyboard_input() {
+            self.ai_open = true;
+            if self.ai_outcome.is_none() && !self.ai_loading {
+                self.start_ai_explain(ctx);
             }
         }
         if f5 {
@@ -3049,8 +3072,8 @@ impl eframe::App for App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(locale.text("atalhos", "shortcuts")).weak().small())
                             .on_hover_text(locale.text(
-                                "Del: finalizar\nShift+Del: finalizar a árvore\nF5: atualizar\nEsc: limpar seleção\nBotão direito: menu da linha",
-                                "Del: terminate\nShift+Del: terminate tree\nF5: refresh\nEsc: clear selection\nRight-click: row menu",
+                                "Del: finalizar\nShift+Del: finalizar a árvore\nF2: explicar processos (IA grátis)\nF5: atualizar\nEsc: limpar seleção\nBotão direito: menu da linha",
+                                "Del: terminate\nShift+Del: terminate tree\nF2: explain processes (Free AI)\nF5: refresh\nEsc: clear selection\nRight-click: row menu",
                             ));
                     });
                 }
@@ -3092,6 +3115,8 @@ impl eframe::App for App {
             });
 
         self.ui_prefs(ctx);
+        self.ui_about(ctx);
+        self.ui_ai_explain(ctx);
         self.ui_purge(ctx);
         self.ui_status(ctx);
         self.save_cfg_if_dirty();
@@ -3141,6 +3166,7 @@ enum Icon {
     Check,
     Flame,
     Gear,
+    Info,
 }
 
 impl Icon {
@@ -3300,6 +3326,11 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, color: Color32, icon: Icon) {
                     s,
                 );
             }
+        }
+        Icon::Info => {
+            p.circle_stroke(pos2(x, y), 6.5, s);
+            p.circle_filled(pos2(x, y - 2.8), 1.0, color);
+            p.line_segment([pos2(x, y - 0.5), pos2(x, y + 3.5)], s);
         }
     }
 }
@@ -3570,6 +3601,21 @@ impl App {
             {
                 self.show_prefs = !self.show_prefs;
             }
+            if nav_item(
+                ui,
+                Icon::Info,
+                self.cfg.locale.text("Sobre & Projetos", "About & Projects"),
+                self.show_about,
+                true,
+                self.cfg.locale.text(
+                    "Mais projetos gratuitos de Lucas OL e informações de privacidade",
+                    "More free projects by Lucas OL and privacy details",
+                ),
+            )
+            .clicked()
+            {
+                self.show_about = !self.show_about;
+            }
         });
         if let Some(v) = go {
             self.go_view(v);
@@ -3664,6 +3710,7 @@ impl App {
                 }
                 self.ui_purge_button(ui);
                 self.ui_modes_button(ui);
+                self.ui_ai_explain_button(ui);
                 if v.is_addon() {
                     return;
                 }
@@ -4469,6 +4516,374 @@ impl App {
             self.table.set_locale(locale);
         }
         self.show_prefs = open;
+    }
+
+    fn drain_ai(&mut self) {
+        if let Some(rx) = &self.ai_rx {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.ai_outcome = Some(outcome);
+                    self.ai_loading = false;
+                    self.ai_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ai_loading = false;
+                    self.ai_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn start_ai_explain(&mut self, ctx: &egui::Context) {
+        if self.ai_loading {
+            return;
+        }
+        let req = ai_explain::build_request(
+            self.table.procs(),
+            self.table.mem(),
+            self.cfg.locale,
+            ai_explain::DEFAULT_MAX_PROCESSES,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        self.ai_loading = true;
+        self.ai_rx = Some(rx);
+        std::thread::spawn(move || {
+            let outcome = ai_explain::explain(&req);
+            let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn ui_ai_explain_button(&mut self, ui: &mut egui::Ui) {
+        let locale = self.cfg.locale;
+        let label = if self.ai_loading {
+            locale.text("Explicando…", "Explaining…")
+        } else {
+            locale.text("Explicar (IA)", "Explain (AI)")
+        };
+        let b = egui::Button::new(RichText::new(label).size(13.0).color(if self.ai_open {
+            ACCENT_FG
+        } else {
+            TEXT
+        }))
+        .fill(if self.ai_open { ACCENT_BG } else { SURFACE })
+        .stroke(if self.ai_open {
+            Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7))
+        } else {
+            Stroke::NONE
+        })
+        .corner_radius(8.0);
+        if ui
+            .add(b)
+            .on_hover_text(locale.text(
+                "Explicar processos e o que pode fechar com IA grátis (F2).\nSó envia nome do executável, RAM, CPU e contagem — nunca argumentos ou arquivos.",
+                "Explain processes & what is safe to close with Free AI (F2).\nSends only executable name, RAM, CPU, and count — never arguments or files.",
+            ))
+            .clicked()
+        {
+            self.ai_open = true;
+            if self.ai_outcome.is_none() && !self.ai_loading {
+                self.start_ai_explain(ui.ctx());
+            }
+        }
+    }
+
+    /// Janela "Explicar processos (IA grátis)": rede só dispara por ação explícita do usuário.
+    fn ui_ai_explain(&mut self, ctx: &egui::Context) {
+        if !self.ai_open {
+            return;
+        }
+        let locale = self.cfg.locale;
+        let mut open = true;
+        let mut trigger_refresh = false;
+        egui::Window::new(locale.text(
+            "Explicar processos (IA grátis)",
+            "Explain processes (Free AI)",
+        ))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(560.0)
+        .default_height(460.0)
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(SURFACE)
+                .corner_radius(CARD_R)
+                .inner_margin(egui::Margin::same(14)),
+        )
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            ui.horizontal(|ui| {
+                if let Some(outcome) = &self.ai_outcome {
+                    let badge_color = if outcome.is_gateway() {
+                        Color32::from_rgb(90, 220, 130)
+                    } else {
+                        Color32::from_rgb(255, 190, 80)
+                    };
+                    chip(ui, outcome.source_badge(locale), badge_color);
+                } else {
+                    chip(
+                        ui,
+                        locale.text("Sob demanda · zero tracking", "On demand · zero tracking"),
+                        ACCENT_FG,
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let btn_label = if self.ai_loading {
+                        locale.text("Analisando…", "Analyzing…")
+                    } else {
+                        locale.text("Atualizar análise", "Refresh analysis")
+                    };
+                    if ui
+                        .add_enabled(
+                            !self.ai_loading,
+                            egui::Button::new(RichText::new(btn_label).size(12.5))
+                                .fill(ACCENT_BG)
+                                .stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7)))
+                                .corner_radius(8.0),
+                        )
+                        .clicked()
+                    {
+                        trigger_refresh = true;
+                    }
+                });
+            });
+
+            ui.label(
+                RichText::new(locale.text(
+                    "Privacidade: só envia nome do executável, RAM (MB), CPU % e contagem de instâncias. Zero argumentos, caminhos ou arquivos.",
+                    "Privacy: sends only executable name, RAM (MB), CPU %, and instance count. Zero command-line args, paths, or files.",
+                ))
+                .color(MUTED)
+                .size(11.5),
+            );
+            ui.separator();
+
+            if self.ai_loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(locale.text(
+                        "Consultando explicação dos maiores consumidores de RAM…",
+                        "Fetching explanation for top RAM consumers…",
+                    ));
+                });
+            }
+
+            if let Some(outcome) = &self.ai_outcome {
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(&outcome.response.summary).size(13.0))
+                                .wrap(),
+                        );
+                    });
+
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        for proc_item in &outcome.response.processes {
+                            let badge_color = match proc_item.safe_to_close {
+                                SafeToClose::Safe => Color32::from_rgb(90, 220, 130),
+                                SafeToClose::Caution => Color32::from_rgb(255, 190, 80),
+                                SafeToClose::Avoid => Color32::from_rgb(245, 100, 100),
+                            };
+                            egui::Frame::new()
+                                .fill(PANEL)
+                                .corner_radius(8.0)
+                                .stroke(Stroke::new(1.0_f32, LINE))
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&proc_item.name).strong().size(13.5),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                chip(
+                                                    ui,
+                                                    proc_item.safe_to_close.label_for(locale),
+                                                    badge_color,
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&proc_item.explanation).size(12.5),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if !proc_item.reason.trim().is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&proc_item.reason)
+                                                    .color(MUTED)
+                                                    .size(11.5),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                        }
+                    });
+            } else if !self.ai_loading {
+                ui.label(
+                    RichText::new(locale.text(
+                        "Clique em \"Atualizar análise\" para explicar os processos que mais consomem RAM agora.",
+                        "Click \"Refresh analysis\" to explain the top RAM consumers right now.",
+                    ))
+                    .color(MUTED),
+                );
+            }
+        });
+        if trigger_refresh {
+            self.start_ai_explain(ctx);
+        }
+        self.ai_open = open;
+    }
+
+    /// Janela "Sobre & Projetos" (Vitrine Cruzada com ?ref=ramdog e apoio condicional).
+    fn ui_about(&mut self, ctx: &egui::Context) {
+        if !self.show_about {
+            return;
+        }
+        let locale = self.cfg.locale;
+        let mut open = true;
+        egui::Window::new(locale.text("Sobre & Projetos", "About & Projects"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::LEFT_BOTTOM, [NAV_W + 12.0, -12.0])
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(SURFACE)
+                    .corner_radius(CARD_R)
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                ui.horizontal(|ui| {
+                    if let Some(t) = &self.logo {
+                        ui.add(egui::Image::new((t.id(), Vec2::splat(28.0))).corner_radius(6.0));
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "RamDog v{} · {}",
+                                env!("CARGO_PKG_VERSION"),
+                                platform_tag()
+                            ))
+                            .strong()
+                            .size(14.5),
+                        );
+                        ui.label(
+                            RichText::new(locale.text(
+                                "Código aberto (MIT) · Zero tracking no binário",
+                                "Open source (MIT) · Zero tracking in the binary",
+                            ))
+                            .color(MUTED)
+                            .size(11.5),
+                        );
+                    });
+                });
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(locale.text("Código-fonte ↗", "Source code ↗"))
+                                    .size(12.0),
+                            )
+                            .fill(SURFACE_HI)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(7.0),
+                        )
+                        .on_hover_text(vitrine::REPO_URL)
+                        .clicked()
+                    {
+                        open_url(vitrine::REPO_URL);
+                    }
+                    if let Some(support) = vitrine::support_url() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(locale.text("☕ Apoiar ↗", "☕ Support ↗"))
+                                        .size(12.0)
+                                        .color(TEXT),
+                                )
+                                .fill(ACCENT_BG)
+                                .stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7)))
+                                .corner_radius(7.0),
+                            )
+                            .on_hover_text(&support)
+                            .clicked()
+                        {
+                            open_url(&support);
+                        }
+                    }
+                });
+
+                ui.separator();
+                ui.label(
+                    RichText::new(locale.text(
+                        "Mais projetos gratuitos de Lucas OL",
+                        "More free projects by Lucas OL",
+                    ))
+                    .strong()
+                    .size(13.0),
+                );
+
+                for project in vitrine::PROJECTS {
+                    egui::Frame::new()
+                        .fill(PANEL)
+                        .corner_radius(8.0)
+                        .stroke(Stroke::new(1.0_f32, LINE))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(project.name).strong().size(12.5));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(project.tagline(locale))
+                                                .color(MUTED)
+                                                .size(11.0),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(locale.text("Abrir ↗", "Open ↗"))
+                                                    .size(11.5)
+                                                    .color(ACCENT_FG),
+                                            )
+                                            .fill(SURFACE_HI)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(6.0),
+                                        )
+                                        .on_hover_text(project.url)
+                                        .clicked()
+                                    {
+                                        open_url(project.url);
+                                    }
+                                });
+                            });
+                        });
+                }
+            });
+        self.show_about = open;
     }
 
     fn breakdown(&self) -> MemBreakdown {

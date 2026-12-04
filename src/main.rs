@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_explain;
 mod app;
 #[cfg(windows)]
 mod boot;
@@ -63,8 +64,13 @@ mod sweep;
 mod sys;
 mod thermal;
 mod usage;
+mod vitrine;
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if handle_cli(&args) {
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     {
         if std::env::args().nth(1).as_deref() == Some("--clean-helper") {
@@ -101,6 +107,85 @@ fn main() -> eframe::Result<()> {
     #[cfg(target_os = "linux")]
     linux::log(&format!("saída: {result:?}"));
     result
+}
+
+fn handle_cli(args: &[String]) -> bool {
+    let cmd = match args.get(1).map(String::as_str) {
+        Some(c) => c,
+        None => return false,
+    };
+    let rest = &args[2..];
+    let want_json = rest.iter().any(|a| a == "--json");
+    let locale = parse_cli_locale(rest);
+
+    match cmd {
+        "about" | "--about" | "projects" | "--projects" => {
+            let support = vitrine::support_url();
+            if want_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&vitrine::about_json(locale, support.as_deref()))
+                        .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                print!("{}", vitrine::render_about_text(locale, support.as_deref()));
+            }
+            true
+        }
+        "explain" | "--explain" => {
+            let mut sampler = procs::Sampler::new();
+            let processes = sampler.sample();
+            let mem = procs::mem_status();
+            let req = ai_explain::build_request(
+                &processes,
+                &mem,
+                locale,
+                ai_explain::DEFAULT_MAX_PROCESSES,
+            );
+            let outcome = ai_explain::explain(&req);
+            if want_json {
+                let source = match &outcome.source {
+                    ai_explain::ExplainSource::Gateway => "gateway",
+                    ai_explain::ExplainSource::LocalFallback(
+                        ai_explain::FallbackReason::RateLimited,
+                    ) => "local_fallback_rate_limited",
+                    ai_explain::ExplainSource::LocalFallback(
+                        ai_explain::FallbackReason::NetworkError(_),
+                    ) => "local_fallback_offline",
+                    ai_explain::ExplainSource::LocalFallback(
+                        ai_explain::FallbackReason::InvalidResponse(_),
+                    ) => "local_fallback_invalid_response",
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "source": source,
+                        "request": req,
+                        "response": outcome.response,
+                    }))
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                print!("{}", ai_explain::render_cli_text(&outcome, locale));
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn parse_cli_locale(args: &[String]) -> config::Locale {
+    for (idx, arg) in args.iter().enumerate() {
+        if let Some(tag) = arg.strip_prefix("--lang=") {
+            return config::Locale::from_tag(tag);
+        }
+        if arg == "--lang" {
+            if let Some(tag) = args.get(idx + 1) {
+                return config::Locale::from_tag(tag);
+            }
+        }
+    }
+    config::Config::load().locale
 }
 
 fn run() -> eframe::Result<()> {
