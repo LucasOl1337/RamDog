@@ -33,21 +33,21 @@ pub const PROJECTS: &[ProjectLink] = &[
     ProjectLink {
         id: "foco",
         name: "Foco",
-        url: "https://lucasol1337.github.io/foco/?ref=ramdog",
+        url: "https://foco.symbiose.si/?ref=ramdog",
         tagline_pt: "Player de música e sprints de foco no terminal com DJ adaptativo",
         tagline_en: "Terminal music player & focus sprints with an adaptive taste DJ",
     },
     ProjectLink {
         id: "sussurro",
         name: "Sussurro",
-        url: "https://lucasol1337.github.io/sussurro/?ref=ramdog",
+        url: "https://sussurro.symbiose.si/?ref=ramdog",
         tagline_pt: "Ditado por voz rápido e local no computador",
         tagline_en: "Fast local voice dictation on your desktop",
     },
     ProjectLink {
         id: "ponte",
         name: "Ponte",
-        url: "https://lucasol1337.github.io/ponte/?ref=ramdog",
+        url: "https://ponte.symbiose.si/?ref=ramdog",
         tagline_pt: "Ponte de terminal e fluxos remotos para agentes e comandos",
         tagline_en: "Terminal bridge and remote workflows for commands and agents",
     },
@@ -168,9 +168,9 @@ mod tests {
         assert!(PROJECTS.len() >= 6);
         let urls: Vec<&str> = PROJECTS.iter().map(|p| p.url).collect();
         for expected_fragment in [
-            "foco/?ref=ramdog",
-            "sussurro/?ref=ramdog",
-            "ponte/?ref=ramdog",
+            "foco.symbiose.si/?ref=ramdog",
+            "sussurro.symbiose.si/?ref=ramdog",
+            "ponte.symbiose.si/?ref=ramdog",
             "lucas-ol.com/?ref=ramdog",
             "benchmark.symbiose.si/?ref=ramdog",
             "arrow.symbiose.si/?ref=ramdog",
