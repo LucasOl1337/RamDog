@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::config::Locale;
 
 pub const SUPPORT_URL_ENV: &str = "RAMDOG_SUPPORT_URL";
+pub const DEFAULT_SUPPORT_URL: &str = "https://ia.symbiose.si/support?ref=ramdog";
 pub const REPO_URL: &str = "https://github.com/LucasOl1337/RamDog";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -73,11 +74,13 @@ pub const PROJECTS: &[ProjectLink] = &[
     },
 ];
 
-/// Returns the optional support URL from `RAMDOG_SUPPORT_URL` when valid (`https://` only).
-/// Hidden by default when unset, empty, or invalid so no broken link is ever displayed.
+/// Returns the voluntary support URL: defaults to `DEFAULT_SUPPORT_URL` (`ia.symbiose.si/support?ref=ramdog`).
+/// Can be overridden via `RAMDOG_SUPPORT_URL` or hidden by setting it to empty / `"off"`.
 pub fn support_url() -> Option<String> {
-    let raw = std::env::var(SUPPORT_URL_ENV).ok();
-    parse_support_url(raw.as_deref())
+    match std::env::var(SUPPORT_URL_ENV) {
+        Ok(raw) => parse_support_url(Some(raw.as_str())),
+        Err(_) => Some(DEFAULT_SUPPORT_URL.to_string()),
+    }
 }
 
 /// Pure validation helper for `RAMDOG_SUPPORT_URL`: accepts only non-empty `https://` URLs
