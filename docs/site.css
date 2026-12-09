@@ -1,0 +1,25 @@
+/* tokens do projeto: RamDog (azul e verde GNOME sobre #1e1e1e) */
+:root{--serif:"Source Serif 4",Georgia,"Times New Roman",serif;--bg:#1e1e1e;--panel:#242424;--text:#f5f5f5;--accent:#3584e4;--accent-text:#78aeed;--accent-2:#33d17a;--link:#78aeed}
+@font-face{font-family:"Source Serif 4";src:url(fonts/source-serif-4-latin-400-normal.woff2) format("woff2");font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:"Source Serif 4";src:url(fonts/source-serif-4-latin-400-italic.woff2) format("woff2");font-weight:400;font-style:italic;font-display:swap}
+.hero-stage video{object-fit:contain;background:#000}
+.frame-bar i{background:var(--accent-2)}
+.ours{background:color-mix(in srgb,var(--accent-2) 7%,transparent)}
+thead .ours{color:var(--accent-2)}
+.nums b{color:var(--accent-2)}
+.tag.on{color:var(--accent-2);border-color:color-mix(in srgb,var(--accent-2) 45%,transparent)}
+.stage .shot:not(.is-wide) img{width:auto;max-width:100%;image-rendering:auto}
+.block-head h2{max-width:20ch}
+.install-cols>div{min-width:0}
+/* capturas densas: palco largo, moldura com a proporção da captura */
+.story{grid-template-columns:minmax(0,2.1fr) minmax(0,25rem);gap:2.5rem}
+.stage{height:auto;max-height:none;top:max(1.5rem,calc(50vh - 20rem))}
+.stage .frame{flex:none}
+.stage .frame-body{flex:none;aspect-ratio:1600/980}
+.stage .shot{padding:0}
+.stage .shot img{border:0}
+.stage .shot.is-wide img{width:100%;height:100%;object-fit:cover}
+.stage .shot:not(.is-wide) img{width:auto;height:auto;max-width:90%;border:1px solid var(--line)}
+.chapter h2{font-size:clamp(1.8rem,3vw,2.3rem)}
+.chapter p{font-size:1.1rem}
+@media(max-width:900px){.story{display:block}}
