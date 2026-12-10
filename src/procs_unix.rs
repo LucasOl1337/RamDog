@@ -104,15 +104,6 @@ fn read_file_into(path: &Path, buf: &mut String) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn read_file_into_with_uid(path: &Path, buf: &mut String) -> Option<Option<u32>> {
-    buf.clear();
-    let mut file = std::fs::File::open(path).ok()?;
-    let uid = file.metadata().ok().map(|m| m.uid());
-    file.read_to_string(buf).ok()?;
-    Some(uid)
-}
-
-#[cfg(target_os = "linux")]
 fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
     if bytes.is_empty() {
         return None;
@@ -306,11 +297,11 @@ impl Sampler {
             };
             path_buf.push(&fname);
             path_buf.push("stat");
-            let Some(uid) = read_file_into_with_uid(&path_buf, &mut read_buf) else {
+            if !read_file_into(&path_buf, &mut read_buf) {
                 path_buf.pop();
                 path_buf.pop();
                 continue;
-            };
+            }
             let Some(stat) = parse_stat(&read_buf) else {
                 path_buf.pop();
                 path_buf.pop();
@@ -321,6 +312,17 @@ impl Sampler {
                 path_buf.pop();
                 continue;
             }
+            // Real UID comes from lstat("/proc/<pid>") (`entry.metadata()`), not
+            // fstat("/proc/<pid>/stat"): for PR_SET_DUMPABLE=0 / sandboxed processes
+            // the kernel can expose root/nobody on inner files while /proc/<pid> keeps
+            // the real UID. Cached in `self.statics` per `(pid, starttime)` so steady-state
+            // ticks incur zero `lstat` calls.
+            let key = (pid, stat.starttime);
+            let uid = self
+                .statics
+                .get(&key)
+                .and_then(|st| st.uid)
+                .or_else(|| entry.metadata().ok().map(|m| m.uid()));
             let kthread = stat.vsize == 0 && stat.rss_pages == 0 && stat.state != Some('Z');
             let (virt, rss, shared) = if kthread {
                 (0, 0, 0)
@@ -439,6 +441,9 @@ impl Sampler {
                     launcher,
                 }
             });
+            if st.uid.is_none() && p.uid.is_some() {
+                st.uid = p.uid;
+            }
             let ticks = p.stat.utime.saturating_add(p.stat.stime);
             let child_ticks = p.stat.cutime.saturating_add(p.stat.cstime);
             let (cpu_raw, cpu_pct, cpu_children, disk_bps) = match self.live.get(&key) {
@@ -1888,6 +1893,68 @@ mod tests {
         assert!(!pid_matches_in(&procfs, boot_time, 100, 99, expected));
         assert!(pid_matches_in(&procfs, boot_time, 100, 42, 0));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sampler_preserves_static_uid_independent_of_stat_file_owner() {
+        let base = std::env::temp_dir().join(format!(
+            "ramdog-uid-cache-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proc_root = base.join("proc");
+        let sys_root = base.join("sys");
+        std::fs::create_dir_all(proc_root.join("555")).unwrap();
+        std::fs::create_dir_all(&sys_root).unwrap();
+        std::fs::write(proc_root.join("stat"), "btime 1700000000\n").unwrap();
+        std::fs::write(proc_root.join("uptime"), "5000.0 0.0\n").unwrap();
+
+        let write_stat = |starttime: u64| {
+            let line = format!(
+                "555 (sd-pam) S 1 555 1 0 -1 4194304 0 0 0 0 10 5 0 0 20 0 1 0 {starttime} 409600 100 0\n"
+            );
+            std::fs::write(proc_root.join("555/stat"), line).unwrap();
+        };
+        write_stat(100);
+
+        let dir_uid = std::fs::symlink_metadata(proc_root.join("555"))
+            .unwrap()
+            .uid();
+        let procfs = ProcFs::new(proc_root.clone(), sys_root);
+        let mut sampler = Sampler::with_procfs(procfs, 4.0, 100, 4096);
+
+        // First contact populates StaticInfo.uid from lstat("/proc/<pid>").
+        let s1 = sampler.sample();
+        let p1 = s1.iter().find(|p| p.pid == 555).unwrap();
+        assert_eq!(p1.uid, Some(dir_uid));
+        assert_eq!(sampler.statics.get(&(555, 100)).unwrap().uid, Some(dir_uid));
+
+        // Simulate a cached StaticInfo whose /proc/<pid> UID differs from the
+        // owner of /proc/<pid>/stat (as happens on PR_SET_DUMPABLE=0 processes):
+        // subsequent ticks must preserve StaticInfo.uid rather than overwriting it
+        // from fstat("/proc/<pid>/stat").
+        let synthetic_uid = dir_uid.wrapping_add(12345);
+        sampler.statics.get_mut(&(555, 100)).unwrap().uid = Some(synthetic_uid);
+        let s2 = sampler.sample();
+        let p2 = s2.iter().find(|p| p.pid == 555).unwrap();
+        assert_eq!(p2.uid, Some(synthetic_uid));
+
+        // If StaticInfo.uid is missing (None), the next tick refills it from
+        // entry.metadata() (lstat("/proc/<pid>")).
+        sampler.statics.get_mut(&(555, 100)).unwrap().uid = None;
+        let s3 = sampler.sample();
+        let p3 = s3.iter().find(|p| p.pid == 555).unwrap();
+        assert_eq!(p3.uid, Some(dir_uid));
+        assert_eq!(sampler.statics.get(&(555, 100)).unwrap().uid, Some(dir_uid));
+
+        // Recycled PID with a new starttime gets a fresh lstat("/proc/<pid>").
+        sampler.statics.get_mut(&(555, 100)).unwrap().uid = Some(synthetic_uid);
+        write_stat(200);
+        let s4 = sampler.sample();
+        let p4 = s4.iter().find(|p| p.pid == 555).unwrap();
+        assert_eq!(p4.uid, Some(dir_uid));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

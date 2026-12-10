@@ -621,8 +621,7 @@ impl ProcessTable {
                                 .map(|p| p.cpu_pct + p.cpu_children_pct)
                                 .unwrap_or(0.0)
                         };
-                        order_dir(ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal))
-                            .then(a.cmp(&b))
+                        order_dir(ca.total_cmp(&cb)).then(a.cmp(&b))
                     });
                     return;
                 }
@@ -668,10 +667,7 @@ impl ProcessTable {
                         (cpu, pid)
                     })
                     .collect();
-                keyed.sort_by(|a, b| {
-                    order_dir(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-                        .then(a.1.cmp(&b.1))
-                });
+                keyed.sort_by(|a, b| order_dir(a.0.total_cmp(&b.0)).then(a.1.cmp(&b.1)));
                 for (dst, (_, pid)) in pids.iter_mut().zip(keyed) {
                     *dst = pid;
                 }
@@ -718,10 +714,7 @@ impl ProcessTable {
                         (g, pid)
                     })
                     .collect();
-                keyed.sort_by(|a, b| {
-                    order_dir(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-                        .then(a.1.cmp(&b.1))
-                });
+                keyed.sort_by(|a, b| order_dir(a.0.total_cmp(&b.0)).then(a.1.cmp(&b.1)));
                 for (dst, (_, pid)) in pids.iter_mut().zip(keyed) {
                     *dst = pid;
                 }
@@ -734,10 +727,7 @@ impl ProcessTable {
                         (d, pid)
                     })
                     .collect();
-                keyed.sort_by(|a, b| {
-                    order_dir(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-                        .then(a.1.cmp(&b.1))
-                });
+                keyed.sort_by(|a, b| order_dir(a.0.total_cmp(&b.0)).then(a.1.cmp(&b.1)));
                 for (dst, (_, pid)) in pids.iter_mut().zip(keyed) {
                     *dst = pid;
                 }
@@ -826,11 +816,7 @@ impl ProcessTable {
                     })
                     .collect();
                 keyed.sort_by(|a, b| {
-                    order_dir(
-                        a.0.cmp(&b.0)
-                            .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)),
-                    )
-                    .then(a.2.cmp(&b.2))
+                    order_dir(a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))).then(a.2.cmp(&b.2))
                 });
                 for (dst, (_, _, pid)) in pids.iter_mut().zip(keyed) {
                     *dst = pid;
@@ -1168,7 +1154,7 @@ impl ProcessTable {
             resolved.push((pid, id));
         }
         let mut groups: Vec<AppGroup> = Vec::with_capacity(by_key.len());
-        for (key, member_indices) in by_key {
+        for (key, mut member_indices) in by_key {
             let mut pids: Vec<u32> = member_indices.iter().map(|&idx| resolved[idx].0).collect();
             self.sort_pids(&mut pids, false, view.sort, view.sort_desc, now_ft);
             let Some(p) = pids.first().and_then(|pid| self.proc(*pid)) else {
@@ -1202,7 +1188,7 @@ impl ProcessTable {
                 origin: String::new(),
                 steal: None,
             };
-            self.fill_group_with_identities(&mut g, now_ft, &member_indices, &resolved);
+            self.fill_group_with_identities(&mut g, now_ft, &mut member_indices, &resolved);
             if !view.resources.passes(
                 g.ram,
                 g.cpu,
@@ -1257,23 +1243,46 @@ impl ProcessTable {
         &self,
         g: &mut AppGroup,
         now_ft: i64,
-        member_indices: &[usize],
+        member_indices: &mut [usize],
         resolved: &[(u32, identity::Identity)],
     ) {
         let mut origin: Option<&str> = None;
         let mut best_label: Option<&str> = None;
         let mut best_richness = 0u8;
-        for &idx in member_indices {
+        let use_bsearch = member_indices.len() > 16;
+        if use_bsearch {
+            member_indices.sort_unstable_by_key(|&idx| resolved[idx].0);
+        }
+        // Iterate in `g.pids` order (already sorted by `sort_pids`) so richness ties
+        // always pick the same primary process as `fill_group_metrics` / `reconcile_groups`.
+        for &pid in &g.pids {
+            let idx = if member_indices.len() == 1 {
+                Some(member_indices[0])
+            } else if use_bsearch {
+                member_indices
+                    .binary_search_by_key(&pid, |&idx| resolved[idx].0)
+                    .ok()
+                    .map(|pos| member_indices[pos])
+            } else {
+                member_indices
+                    .iter()
+                    .copied()
+                    .find(|&idx| resolved[idx].0 == pid)
+            };
+            let Some(idx) = idx else {
+                continue;
+            };
             let id = &resolved[idx].1;
             let r = identity::richness(id);
+            let id_origin = id.origin.as_deref().filter(|o| !o.is_empty());
             if best_richness < r {
                 best_richness = r;
                 best_label = Some(id.label.as_str());
-                if let Some(o) = id.origin.as_deref() {
+                if let Some(o) = id_origin {
                     origin = Some(o);
                 }
             } else if origin.is_none() {
-                if let Some(o) = id.origin.as_deref() {
+                if let Some(o) = id_origin {
                     origin = Some(o);
                 }
             }

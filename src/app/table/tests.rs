@@ -509,6 +509,144 @@ fn grouped_reconcile_drops_filtered_members_and_avoids_duplicate_when_expanded_g
 }
 
 #[test]
+fn group_identity_tiebreak_follows_sorted_pids_and_stays_stable_on_reconcile() {
+    let make_steam_procs = || {
+        let mut reaper = proc_info(100, "reaper", 10);
+        reaper.cmdline = "reaper SteamLaunch AppId=9999999".into();
+        reaper.launcher.steam_app_id = Some(9999999);
+
+        let mut proton = proc_info(101, "proton", 5);
+        proton.cmdline = "python3 proton waitforexitandrun".into();
+        proton.launcher.steam_app_id = Some(9999999);
+
+        let mut game = proc_info(200, "Overwatch.exe", 2000);
+        game.exe_path = "/home/user/.local/share/Steam/steamapps/common/Overwatch/Overwatch.exe".into();
+        game.cmdline = "Z:\\Overwatch\\Overwatch.exe".into();
+        game.launcher.steam_app_id = Some(9999999);
+
+        // Sanity check: all three share the same group key and exact same richness (52),
+        // while having different labels ("Steam 9999999" vs "Overwatch 2").
+        let id_reaper = crate::identity::of(&reaper);
+        let id_game = crate::identity::of(&game);
+        assert_eq!(id_reaper.key, "steam:9999999");
+        assert_eq!(id_game.key, "steam:9999999");
+        assert_eq!(crate::identity::richness(&id_reaper), crate::identity::richness(&id_game));
+        assert_ne!(id_reaper.label, id_game.label);
+
+        (reaper, proton, game)
+    };
+
+    let vs = ViewState {
+        group_apps: true,
+        sort: SortKey::Ram,
+        sort_desc: true,
+        ..ViewState::default()
+    };
+
+    // Reversed input order: small wrappers appear BEFORE the main 2000 MB game process.
+    let (reaper, proton, game) = make_steam_procs();
+    let mut table_rev = table_with(vec![reaper.clone(), proton.clone(), game.clone()]);
+    let rows_rev = table_rev.rows_for_frame(false, &vs.as_view(), NOW_FT).to_vec();
+    let gi_rev = match rows_rev[0] {
+        Row::AppHeader { gi } => gi,
+        other => panic!("expected AppHeader, got {other:?}"),
+    };
+    let g_rev = table_rev.group(gi_rev).unwrap();
+    assert_eq!(g_rev.pids, vec![200, 100, 101]);
+    assert_eq!(g_rev.name, "Overwatch 2");
+    assert_eq!(g_rev.origin, "Steam / Proton");
+
+    // Normal input order produces the exact same group name and origin.
+    let mut table_fwd = table_with(vec![game.clone(), reaper.clone(), proton]);
+    let rows_fwd = table_fwd.rows_for_frame(false, &vs.as_view(), NOW_FT).to_vec();
+    let gi_fwd = match rows_fwd[0] {
+        Row::AppHeader { gi } => gi,
+        other => panic!("expected AppHeader, got {other:?}"),
+    };
+    assert_eq!(table_fwd.group(gi_fwd).unwrap().name, g_rev.name);
+    assert_eq!(table_fwd.group(gi_fwd).unwrap().origin, g_rev.origin);
+
+    // Next tick under hover: pid 101 exits -> reconcile_groups triggers fill_group_metrics
+    // with refresh_identity = true. Group name must remain identical without jumping.
+    table_rev.ingest(
+        vec![reaper, game],
+        MemStatus::default(),
+        KernelMem::default(),
+        &SysSample::default(),
+        &BTreeMap::new(),
+        MemMetric::Private,
+        Locale::Portuguese,
+    );
+    let rows_after = table_rev.rows_for_frame(true, &vs.as_view(), NOW_FT).to_vec();
+    let gi_after = match rows_after[0] {
+        Row::AppHeader { gi } => gi,
+        other => panic!("expected AppHeader after reconcile, got {other:?}"),
+    };
+    let g_after = table_rev.group(gi_after).unwrap();
+    assert_eq!(g_after.pids, vec![200, 100]);
+    assert_eq!(g_after.name, "Overwatch 2");
+    assert_eq!(g_after.origin, "Steam / Proton");
+
+    // Also exercise the large-group (> 16 members) binary-search path with reversed input.
+    let mut big_group = Vec::with_capacity(20);
+    for i in 0..19u32 {
+        let mut helper = proc_info(300 + i, "reaper", 10 + u64::from(i));
+        helper.cmdline = "reaper SteamLaunch AppId=9999999".into();
+        helper.launcher.steam_app_id = Some(9999999);
+        big_group.push(helper);
+    }
+    let mut main_game = proc_info(250, "Overwatch.exe", 4000);
+    main_game.exe_path =
+        "/home/user/.local/share/Steam/steamapps/common/Overwatch/Overwatch.exe".into();
+    main_game.cmdline = "Z:\\Overwatch\\Overwatch.exe".into();
+    main_game.launcher.steam_app_id = Some(9999999);
+    big_group.push(main_game);
+
+    let mut table_big = table_with(big_group);
+    let rows_big = table_big.rows_for_frame(false, &vs.as_view(), NOW_FT).to_vec();
+    let gi_big = match rows_big[0] {
+        Row::AppHeader { gi } => gi,
+        other => panic!("expected AppHeader for large group, got {other:?}"),
+    };
+    let g_big = table_big.group(gi_big).unwrap();
+    assert_eq!(g_big.pids[0], 250);
+    assert_eq!(g_big.name, "Overwatch 2");
+    assert_eq!(g_big.origin, "Steam / Proton");
+}
+
+#[test]
+fn sort_pids_and_groups_handle_nan_floats_without_panicking() {
+    // Exercise both the small-slice fast path (<= 8) and the general keyed path (> 8),
+    // as well as grouped sorting via `cmp_sort_fields`, with NaN values across float columns.
+    for count in [4u32, 16u32] {
+        let mut procs = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let mut p = proc_info(100 + i, if i % 2 == 0 { "alpha" } else { "beta" }, 10 + u64::from(i));
+            p.cpu_pct = if i % 3 == 0 { f32::NAN } else { i as f32 };
+            p.gpu_load = Some(if i % 4 == 0 { f32::NAN } else { i as f32 * 2.0 });
+            p.disk_bps = if i % 5 == 0 { f64::NAN } else { i as f64 * 100.0 };
+            procs.push(p);
+        }
+        let mut table = table_with(procs);
+        for group_apps in [false, true] {
+            for sort in [SortKey::Cpu, SortKey::Gpu, SortKey::Disk, SortKey::Steal] {
+                for sort_desc in [true, false] {
+                    let vs = ViewState {
+                        group_apps,
+                        sort,
+                        sort_desc,
+                        ..ViewState::default()
+                    };
+                    table.invalidate();
+                    let rows = table.rows_for_frame(false, &vs.as_view(), NOW_FT);
+                    assert!(!rows.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn system_rows_and_cpu_gap_interleave_by_value_without_splitting_open_apps() {
     let mut b1 = proc_info(1, "brave", 500);
     b1.cpu_pct = 20.0;

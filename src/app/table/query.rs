@@ -155,11 +155,11 @@ pub(super) fn cmp_sort_fields(
         SortKey::Ram => a.ram.cmp(&b.ram),
         SortKey::Cat => a.cat.cmp(&b.cat).then(b.ram.cmp(&a.ram)),
         SortKey::Pid => a.pid_key.cmp(&b.pid_key),
-        SortKey::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(Ordering::Equal),
-        SortKey::Gpu => a.gpu.partial_cmp(&b.gpu).unwrap_or(Ordering::Equal),
+        SortKey::Cpu => a.cpu.total_cmp(&b.cpu),
+        SortKey::Gpu => a.gpu.total_cmp(&b.gpu),
         SortKey::Vram => a.vram.cmp(&b.vram),
         SortKey::State => a.state.cmp(&b.state),
-        SortKey::Disk => a.disk.partial_cmp(&b.disk).unwrap_or(Ordering::Equal),
+        SortKey::Disk => a.disk.total_cmp(&b.disk),
         SortKey::Age => b.create_time.cmp(&a.create_time),
         SortKey::Parent => {
             let o = a.parent_name.cmp(b.parent_name);
@@ -169,11 +169,10 @@ pub(super) fn cmp_sort_fields(
                 o
             }
         }
-        SortKey::Steal => a.steal_rank.cmp(&b.steal_rank).then(
-            a.steal_cpu
-                .partial_cmp(&b.steal_cpu)
-                .unwrap_or(Ordering::Equal),
-        ),
+        SortKey::Steal => a
+            .steal_rank
+            .cmp(&b.steal_rank)
+            .then(a.steal_cpu.total_cmp(&b.steal_cpu)),
     };
     if desc {
         ord.reverse()
