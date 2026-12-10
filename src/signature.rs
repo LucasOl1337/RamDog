@@ -9,7 +9,9 @@
 //! só sob demanda, para o processo selecionado, numa thread, com o resultado cacheado por
 //! caminho.
 
+#[cfg(windows)]
 use std::ffi::c_void;
+#[cfg(windows)]
 use std::ptr;
 
 use crate::config::Locale;
@@ -19,8 +21,10 @@ pub enum Trust {
     #[cfg(target_os = "linux")]
     Package { name: String, verified: bool },
     /// Assinatura presente, íntegra e encadeando até uma raiz confiável.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Valid,
     /// Nenhuma assinatura no arquivo (nem catálogo do Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
     Unsigned,
     /// Assinado, mas a verificação reprovou (adulterado, expirado, raiz desconhecida).
     Invalid(String),
@@ -36,6 +40,7 @@ pub struct SigInfo {
 }
 
 impl SigInfo {
+    #[allow(dead_code)]
     pub fn label(&self) -> String {
         self.label_for(Locale::Portuguese)
     }
@@ -90,6 +95,7 @@ impl SigInfo {
         }
     }
 
+    #[allow(dead_code)]
     pub fn tip(&self) -> &'static str {
         self.tip_for(Locale::Portuguese)
     }

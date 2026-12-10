@@ -76,7 +76,7 @@ impl Metrics {
 fn read_loadavg() -> Option<(f32, f32, f32)> {
     #[cfg(target_os = "linux")]
     {
-        return read_loadavg_in(Path::new("/proc"));
+        read_loadavg_in(Path::new("/proc"))
     }
     #[cfg(not(target_os = "linux"))]
     {

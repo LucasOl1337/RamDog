@@ -149,11 +149,11 @@ impl HwTempReader {
     pub fn spawn() -> Option<Self> {
         #[cfg(target_os = "linux")]
         {
-            return Some(Self {});
+            Some(Self {})
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            return None;
+            None
         }
         #[cfg(windows)]
         {
@@ -211,7 +211,7 @@ impl HwTempReader {
                 reading.control_ready = true;
                 reading.control_error = control.error;
             }
-            return reading;
+            reading
         }
         #[cfg(windows)]
         {

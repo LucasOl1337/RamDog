@@ -101,9 +101,10 @@ pub fn snapshot() -> DesktopSnapshot {
     });
     cache.lock().map(|d| d.clone()).unwrap_or_default()
 }
-fn name_index() -> &'static (HashMap<String, (u8, String)>, HashMap<String, String>) {
-    static INDEX: OnceLock<(HashMap<String, (u8, String)>, HashMap<String, String>)> =
-        OnceLock::new();
+type NameIndex = (HashMap<String, (u8, String)>, HashMap<String, String>);
+
+fn name_index() -> &'static NameIndex {
+    static INDEX: OnceLock<NameIndex> = OnceLock::new();
     INDEX.get_or_init(|| {
         // Por programa (mesma regra de desempate dos ícones) e por classe de janela
         // (`StartupWMClass` ou o nome do arquivo `.desktop`).
@@ -122,7 +123,7 @@ fn name_index() -> &'static (HashMap<String, (u8, String)>, HashMap<String, Stri
                     continue;
                 };
                 if fields.get("NoDisplay").is_some_and(|v| v == "true")
-                    && fields.get("StartupWMClass").is_none()
+                    && !fields.contains_key("StartupWMClass")
                 {
                     continue;
                 }

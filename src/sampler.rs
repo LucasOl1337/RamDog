@@ -128,7 +128,7 @@ pub fn spawn(ctx: egui::Context, interval_ms: u64) -> SamplerHandle {
         force: force.clone(),
         hw_cmd: hwtemp_reader.as_ref().map(|r| r.sender()),
     };
-    thread::Builder::new()
+    if let Err(err) = thread::Builder::new()
         .name("ramdog-sampler".into())
         .spawn(move || {
             let mut sampler = Sampler::new();
@@ -222,7 +222,9 @@ pub fn spawn(ctx: egui::Context, interval_ms: u64) -> SamplerHandle {
                 thread::sleep(Duration::from_millis(50));
             }
         })
-        .expect("spawn sampler thread");
+    {
+        eprintln!("ramdog: failed to spawn sampler thread: {err}");
+    }
     h
 }
 

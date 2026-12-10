@@ -37,6 +37,28 @@ fn family_from_basename(base: &str) -> Option<&'static str> {
     }
 }
 
+fn family_from_basename_ci(base: &str) -> Option<&'static str> {
+    const MAP: &[(&str, &str)] = &[
+        ("claude", "claude"),
+        ("claude-code", "claude"),
+        ("codex", "codex"),
+        ("grok", "grok"),
+        ("grok-bot", "grok"),
+        ("chatgpt", "chatgpt"),
+        ("maestri", "maestri"),
+        ("maestri-app", "maestri"),
+        ("cursor", "cursor"),
+        ("hermes", "hermes"),
+        ("hermes-agent", "hermes"),
+        ("opencode", "opencode"),
+        ("gemini", "gemini"),
+        ("gemini-cli", "gemini"),
+    ];
+    MAP.iter()
+        .find(|(k, _)| base.eq_ignore_ascii_case(k))
+        .map(|(_, v)| *v)
+}
+
 fn family_label(slug: &str) -> String {
     match slug {
         "claude" => "Claude".into(),
@@ -168,8 +190,8 @@ pub fn resolve_with_steam(
             };
         }
     }
-    if let Some(label) = windows_game_label(&facts) {
-        if is_wine_runtime(facts.name, facts.exe_path) || looks_like_windows_game(facts.name) {
+    if is_wine_runtime(facts.name, facts.exe_path) || looks_like_windows_game(facts.name) {
+        if let Some(label) = windows_game_label(&facts) {
             let key = format!("game:{}", label.to_lowercase().replace(' ', "-"));
             return Identity {
                 key,
@@ -268,22 +290,63 @@ pub fn steam_app_id_from(
 }
 
 pub fn parse_steam_id(text: &str) -> Option<u32> {
-    for marker in [
-        "compatdata/",
-        "rungameid/",
-        "SteamAppId=",
-        "STEAM_COMPAT_APP_ID=",
-    ] {
-        if let Some(rest) = find_ci(text, marker) {
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(id) = digits.parse::<u32>() {
-                if id > 0 {
-                    return Some(id);
+    // Shortest marker is "rungameid/" (10 bytes) + at least 1 digit.
+    let bytes = text.as_bytes();
+    if bytes.len() < 11 {
+        return None;
+    }
+    const MARKERS: [&[u8]; 4] = [
+        b"compatdata/",
+        b"rungameid/",
+        b"steamappid=",
+        b"steam_compat_app_id=",
+    ];
+    let mut best_rank = usize::MAX;
+    let mut best_id: Option<u32> = None;
+    for i in 0..bytes.len() {
+        let first = bytes[i] | 0x20;
+        let candidates: &[usize] = match first {
+            b'c' => &[0],
+            b'r' => &[1],
+            b's' => &[2, 3],
+            _ => continue,
+        };
+        for &rank in candidates {
+            if rank >= best_rank {
+                continue;
+            }
+            let m = MARKERS[rank];
+            if i + m.len() < bytes.len() && bytes[i..i + m.len()].eq_ignore_ascii_case(m) {
+                let mut id: u32 = 0;
+                let mut saw_digit = false;
+                let mut overflow = false;
+                for &b in &bytes[i + m.len()..] {
+                    if !b.is_ascii_digit() {
+                        break;
+                    }
+                    saw_digit = true;
+                    match id
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(u32::from(b - b'0')))
+                    {
+                        Some(v) => id = v,
+                        None => {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                }
+                if saw_digit && !overflow && id > 0 {
+                    best_rank = rank;
+                    best_id = Some(id);
+                    if rank == 0 {
+                        return best_id;
+                    }
                 }
             }
         }
     }
-    None
+    best_id
 }
 
 pub fn parse_acf_name(text: &str) -> Option<String> {
@@ -294,7 +357,7 @@ pub fn parse_acf_name(text: &str) -> Option<String> {
     if name.is_empty() {
         None
     } else {
-        Some(name.replace('®', "").replace('™', "").trim().to_string())
+        Some(name.replace(['®', '™'], "").trim().to_string())
     }
 }
 
@@ -337,28 +400,46 @@ pub fn qemu_avd(cmdline: &str) -> Option<&str> {
 }
 
 pub fn project_from_path(path: &str) -> Option<String> {
-    let parts: Vec<&str> = Path::new(path)
-        .components()
-        .filter_map(|c| c.as_os_str().to_str())
-        .collect();
-    for i in 0..parts.len() {
-        if parts[i].starts_with(".venv") && i > 0 {
-            let parent = parts[i - 1];
-            if parent != "home" && parent != "Users" && !parent.starts_with('.') {
-                return Some(parent.to_string());
-            }
-        }
+    if path.is_empty()
+        || (!path.contains(".venv")
+            && !path.contains("Projects")
+            && !path.contains("projects")
+            && !path.contains("work"))
+    {
+        return None;
     }
-    for marker in ["Projects", "projects", "work"] {
-        if let Some(i) = parts.iter().position(|p| *p == marker) {
-            if let Some(name) = parts.get(i + 1) {
-                if !name.starts_with('.') && *name != "bin" && *name != "lib" {
-                    return Some((*name).to_string());
+    let mut prev: Option<&str> = None;
+    let mut marker_project: Option<&str> = None;
+    let mut marker_rank = usize::MAX;
+    let mut expecting_marker_rank: Option<usize> = None;
+    for c in Path::new(path).components() {
+        let Some(part) = c.as_os_str().to_str() else {
+            prev = None;
+            expecting_marker_rank = None;
+            continue;
+        };
+        if part.starts_with(".venv") {
+            if let Some(parent) = prev {
+                if parent != "home" && parent != "Users" && !parent.starts_with('.') {
+                    return Some(parent.to_string());
                 }
             }
         }
+        if let Some(rank) = expecting_marker_rank.take() {
+            if !part.starts_with('.') && part != "bin" && part != "lib" && rank < marker_rank {
+                marker_rank = rank;
+                marker_project = Some(part);
+            }
+        }
+        expecting_marker_rank = match part {
+            "Projects" => Some(0),
+            "projects" => Some(1),
+            "work" => Some(2),
+            _ => None,
+        };
+        prev = Some(part);
     }
-    None
+    marker_project.map(str::to_string)
 }
 
 fn steam_id(facts: &Facts<'_>) -> Option<u32> {
@@ -378,8 +459,9 @@ fn windows_game_label(facts: &Facts<'_>) -> Option<String> {
 }
 
 fn looks_like_windows_game(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.ends_with(".exe") && !is_wine_helper(&n)
+    name.len() >= 4
+        && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".exe")
+        && !is_wine_helper(name)
 }
 
 fn pretty_win_exe(name: &str) -> String {
@@ -387,74 +469,87 @@ fn pretty_win_exe(name: &str) -> String {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(name);
-    match stem.to_ascii_lowercase().as_str() {
-        "overwatch" | "overwatch2" => "Overwatch 2".into(),
-        "cyberpunk2077" => "Cyberpunk 2077".into(),
-        other => title_case(other),
+    if stem.eq_ignore_ascii_case("overwatch") || stem.eq_ignore_ascii_case("overwatch2") {
+        "Overwatch 2".into()
+    } else if stem.eq_ignore_ascii_case("cyberpunk2077") {
+        "Cyberpunk 2077".into()
+    } else {
+        title_case(stem)
     }
 }
 
 fn is_wine_helper(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    let n = n.rsplit(['/', '\\']).next().unwrap_or(&n);
-    matches!(
-        n,
-        "wine"
-            | "wine64"
-            | "wine64.exe"
-            | "wine.exe"
-            | "wineserver"
-            | "wineserver.exe"
-            | "start.exe"
-            | "plugplay.exe"
-            | "services.exe"
-            | "explorer.exe"
-            | "rpcss.exe"
-            | "winedevice.exe"
-            | "svchost.exe"
-    )
+    let n = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    [
+        "wine",
+        "wine64",
+        "wine64.exe",
+        "wine.exe",
+        "wineserver",
+        "wineserver.exe",
+        "start.exe",
+        "plugplay.exe",
+        "services.exe",
+        "explorer.exe",
+        "rpcss.exe",
+        "winedevice.exe",
+        "svchost.exe",
+    ]
+    .iter()
+    .any(|h| n.eq_ignore_ascii_case(h))
 }
 
 /// Binários do próprio cliente Steam (não o runtime que embrulha o jogo).
 fn is_steam_client(name: &str, exe: &str) -> bool {
-    let n = basename(exe, name).to_ascii_lowercase();
-    let e = exe.to_ascii_lowercase();
-    matches!(
-        n.as_str(),
-        "steam"
-            | "steam.sh"
-            | "steamwebhelper"
-            | "steamwebhelper_sniper_wrap.sh"
-            | "steamservice"
-            | "steam-runtime-launcher-service"
-            | "steamerrorreporter"
-            | "fossilize_replay"
-    ) || ((e.contains("/steam/ubuntu12_32/") || e.contains("/steam/ubuntu12_64/"))
-        && !n.ends_with(".exe"))
+    let n = basename_str(exe, name);
+    if [
+        "steam",
+        "steam.sh",
+        "steamwebhelper",
+        "steamwebhelper_sniper_wrap.sh",
+        "steamservice",
+        "steam-runtime-launcher-service",
+        "steamerrorreporter",
+        "fossilize_replay",
+    ]
+    .iter()
+    .any(|s| n.eq_ignore_ascii_case(s))
+    {
+        return true;
+    }
+    let ends_exe = n.len() >= 4 && n.as_bytes()[n.len() - 4..].eq_ignore_ascii_case(b".exe");
+    if ends_exe {
+        return false;
+    }
+    if let Some(rest) = find_ci(exe, "/steam/ubuntu12_") {
+        return rest.starts_with("32/") || rest.starts_with("64/");
+    }
+    false
 }
 
 fn is_wine_runtime(name: &str, exe: &str) -> bool {
-    is_wine_helper(name) || exe.to_ascii_lowercase().contains("/wine")
+    is_wine_helper(name) || find_ci(exe, "/wine").is_some()
 }
 
 fn is_runtime_name(name: &str, exe: &str) -> bool {
-    let n = basename(exe, name).to_ascii_lowercase();
-    is_wine_helper(&n)
-        || matches!(
-            n.as_str(),
-            "python"
-                | "python3"
-                | "python3.11"
-                | "python3.12"
-                | "python3.13"
-                | "python3.14"
-                | "node"
-                | "nodejs"
-                | "electron"
-                | "java"
-                | "qemu-system-x86_64"
-                | "qemu-system-x86"
-        )
+    let n = basename_str(exe, name);
+    is_wine_helper(n)
+        || [
+            "python",
+            "python3",
+            "python3.11",
+            "python3.12",
+            "python3.13",
+            "python3.14",
+            "node",
+            "nodejs",
+            "electron",
+            "java",
+            "qemu-system-x86_64",
+            "qemu-system-x86",
+        ]
+        .iter()
+        .any(|r| n.eq_ignore_ascii_case(r))
 }
 
 fn project_name(facts: &Facts<'_>) -> Option<String> {
@@ -478,14 +573,29 @@ fn pretty_project(name: &str) -> String {
 
 fn exe_key(exe: &str, name: &str) -> String {
     if !exe.is_empty() {
-        let path = if cfg!(windows) {
-            exe.to_lowercase()
+        let mut key = String::with_capacity(4 + exe.len());
+        key.push_str("exe:");
+        if cfg!(windows) {
+            if exe.is_ascii() {
+                key.push_str(exe);
+                key[4..].make_ascii_lowercase();
+            } else {
+                key.push_str(&exe.to_lowercase());
+            }
         } else {
-            exe.to_string()
-        };
-        format!("exe:{path}")
+            key.push_str(exe);
+        }
+        key
     } else {
-        format!("name:{}", name.to_lowercase())
+        let mut key = String::with_capacity(5 + name.len());
+        key.push_str("name:");
+        if name.is_ascii() {
+            key.push_str(name);
+            key[5..].make_ascii_lowercase();
+        } else {
+            key.push_str(&name.to_lowercase());
+        }
+        key
     }
 }
 
@@ -498,31 +608,36 @@ pub fn is_agent_cli(p: &crate::procs::ProcInfo) -> bool {
 /// o processo se deu. O gateway do Hermes roda `python3.11` e se renomeia para `hermes`:
 /// só pelo exe ele caía no grupo do python, separado dos filhos que o Hermes abriu.
 fn cli_family(exe: &str, name: &str) -> Option<&'static str> {
-    family_from_basename(&basename(exe, name)).or_else(|| {
-        let name = name.to_lowercase();
-        family_from_basename(name.trim_end_matches(".exe"))
+    family_from_basename(basename_str(exe, name)).or_else(|| {
+        let trimmed = if name.len() >= 4
+            && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".exe")
+        {
+            &name[..name.len() - 4]
+        } else {
+            name
+        };
+        family_from_basename_ci(trimmed)
     })
 }
 
-fn basename(exe: &str, name: &str) -> String {
+fn basename_str<'a>(exe: &'a str, name: &'a str) -> &'a str {
     Path::new(exe)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(name)
         .trim_end_matches(".exe")
-        .to_string()
 }
 
 fn display_basename(name: &str, exe: &str) -> String {
     let raw = if name.is_empty() {
-        basename(exe, name)
+        basename_str(exe, name)
     } else {
-        name.to_string()
+        name
     };
-    if looks_like_windows_game(&raw) {
-        pretty_win_exe(&raw)
+    if looks_like_windows_game(raw) {
+        pretty_win_exe(raw)
     } else {
-        raw
+        raw.to_string()
     }
 }
 
@@ -543,7 +658,7 @@ fn is_generic_title(title: &str) -> bool {
 }
 
 fn title_case(stem: &str) -> String {
-    stem.split(|c: char| c == '-' || c == '_' || c == '.')
+    stem.split(['-', '_', '.'])
         .filter(|s| !s.is_empty())
         .map(|s| {
             let mut c = s.chars();
@@ -562,8 +677,12 @@ fn find_ci<'a>(hay: &'a str, needle: &str) -> Option<&'a str> {
     if n.is_empty() || h.len() < n.len() {
         return None;
     }
-    for i in 0..=h.len() - n.len() {
-        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+    let first_lo = n[0].to_ascii_lowercase();
+    let first_hi = n[0].to_ascii_uppercase();
+    let last = h.len() - n.len();
+    for i in 0..=last {
+        let b = h[i];
+        if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
             return Some(&hay[i + n.len()..]);
         }
     }
@@ -603,6 +722,7 @@ pub fn leftover_reason_for(
     None
 }
 
+#[allow(dead_code)]
 pub fn state_label(
     kernel_state: Option<char>,
     focused: bool,
@@ -618,6 +738,7 @@ pub fn state_label(
     )
 }
 
+#[allow(dead_code)]
 pub fn state_label_for(
     kernel_state: Option<char>,
     focused: bool,
@@ -950,5 +1071,28 @@ mod tests {
             let lower = mk("worker", "/opt/a/worker", None);
             assert_ne!(of(&upper).key, of(&lower).key);
         }
+    }
+
+    #[test]
+    fn parse_steam_id_and_project_from_path_handle_priority_and_overflow_edges() {
+        // compatdata takes priority over rungameid regardless of order in text
+        assert_eq!(
+            parse_steam_id("steam://rungameid/111 /compatdata/222/pfx"),
+            Some(222)
+        );
+        // Zero and overflowing IDs are rejected
+        assert_eq!(parse_steam_id("/compatdata/0/pfx"), None);
+        assert_eq!(parse_steam_id("/compatdata/999999999999999999/pfx"), None);
+        assert_eq!(parse_steam_id("short"), None);
+
+        // .venv takes priority over Projects/work
+        assert_eq!(
+            project_from_path("/home/lho/Projects/outer/inner/.venv/bin/python").as_deref(),
+            Some("inner")
+        );
+        // Hidden dirs, bin, lib are skipped after marker
+        assert_eq!(project_from_path("/home/lho/Projects/.hidden/app"), None);
+        assert_eq!(project_from_path("/home/lho/work/bin/tool"), None);
+        assert_eq!(project_from_path("/usr/bin/chrome"), None);
     }
 }

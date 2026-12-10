@@ -214,7 +214,7 @@ fn sweep_name(p: &ProcInfo) -> String {
 
 /// Targets eligible for automatic termination: detached, old, high lifetime average,
 /// still spinning recently, without a window, and outside protected session plumbing.
-pub fn auto_targets<'a>(rows: &'a [Row], me: u32) -> Vec<&'a Row> {
+pub fn auto_targets(rows: &[Row], me: u32) -> Vec<&Row> {
     rows.iter()
         .filter(|r| {
             r.class == Class::Detached

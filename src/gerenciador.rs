@@ -43,13 +43,15 @@ pub fn run() -> eframe::Result<()> {
         return Ok(());
     }
     procs::enable_debug_privilege();
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("Gerenciador · RamDog")
         .with_app_id(APP_ID)
-        .with_icon(crate::app_icon())
         .with_inner_size([W, H])
         .with_min_inner_size([MIN_W, MIN_H])
         .with_decorations(false);
+    if let Some(icon) = crate::app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
         viewport,
         vsync: !cfg!(target_os = "linux"),
@@ -1156,11 +1158,7 @@ impl Gerenciador {
             })
             .collect();
         let more = names.len().saturating_sub(8);
-        let mut tip = if self.pt() {
-            format!("PID {} · {}", e.pids[0], list.join(", "))
-        } else {
-            format!("PID {} · {}", e.pids[0], list.join(", "))
-        };
+        let mut tip = format!("PID {} · {}", e.pids[0], list.join(", "));
         if more > 0 {
             tip.push_str(&format!(" +{more}"));
         }

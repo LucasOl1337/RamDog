@@ -81,12 +81,18 @@ pub fn is_desktop_shell(name_lower: &str) -> bool {
 
 /// Program name for runtime-hosted processes (`node .../chrome-devtools-axi/...`).
 pub fn program_label(p: &ProcInfo) -> String {
-    let base = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
-    let exe = base(&p.exe_path);
-    let exe = if exe.is_empty() { p.name.clone() } else { exe };
+    fn base(s: &str) -> &str {
+        s.rsplit('/').next().unwrap_or(s)
+    }
+    let exe_str = base(&p.exe_path);
+    let exe = if exe_str.is_empty() {
+        p.name.as_str()
+    } else {
+        exe_str
+    };
     let runtime = ["node", "bun", "deno", "python", "python3", "java"]
         .iter()
-        .any(|r| exe == *r || exe.starts_with(&format!("{r}.")));
+        .any(|r| exe == *r || exe.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')));
     if runtime {
         let script = p
             .cmdline
@@ -96,7 +102,12 @@ pub fn program_label(p: &ProcInfo) -> String {
         if let Some(script) = script {
             if let Some((_, rest)) = script.rsplit_once("node_modules/") {
                 let pkg = if rest.starts_with('@') {
-                    rest.splitn(3, '/').take(2).collect::<Vec<_>>().join("/")
+                    let mut parts = rest.splitn(3, '/');
+                    match (parts.next(), parts.next()) {
+                        (Some(scope), Some(name)) => format!("{scope}/{name}"),
+                        (Some(scope), None) => scope.to_string(),
+                        _ => rest.to_string(),
+                    }
                 } else {
                     rest.split('/').next().unwrap_or(rest).to_string()
                 };
@@ -105,7 +116,7 @@ pub fn program_label(p: &ProcInfo) -> String {
             return format!("{exe} {}", base(script));
         }
     }
-    exe
+    exe.to_string()
 }
 
 /// Lightweight indexed parent-child view over a process slice, shared by graph,
@@ -118,9 +129,11 @@ pub struct ProcessIndex<'a> {
 
 impl<'a> ProcessIndex<'a> {
     pub fn build(procs: &'a [ProcInfo]) -> Self {
-        let by_pid: HashMap<u32, usize> =
-            procs.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
-        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut by_pid: HashMap<u32, usize> = HashMap::with_capacity(procs.len());
+        for (i, p) in procs.iter().enumerate() {
+            by_pid.insert(p.pid, i);
+        }
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::with_capacity(procs.len() / 4);
         for p in procs {
             if p.ppid != 0 && p.ppid != p.pid && by_pid.contains_key(&p.ppid) {
                 children.entry(p.ppid).or_default().push(p.pid);
@@ -275,25 +288,37 @@ impl<'a> ProcessGraph<'a> {
         let index = ProcessIndex::build(procs);
         let ids: Vec<Identity> = procs.iter().map(identity::of).collect();
 
-        // Climb while parent shares the same identity key.
-        let root_of = |mut i: usize| -> usize {
-            for _ in 0..64 {
-                let Some(&pi) = index.by_pid.get(&procs[i].ppid) else {
-                    break;
-                };
-                if procs[i].ppid == 0 || ids[pi].key != ids[i].key {
-                    break;
-                }
-                i = pi;
-            }
-            i
-        };
-
+        // Climb while parent shares the same identity key (memoized per process index).
+        let mut root_cache: Vec<usize> = vec![usize::MAX; procs.len()];
+        let mut path_buf: Vec<usize> = Vec::with_capacity(16);
         let mut inst_of: Vec<usize> = vec![usize::MAX; procs.len()];
-        let mut insts: Vec<Instance> = Vec::new();
-        let mut by_root: HashMap<usize, usize> = HashMap::new();
+        let mut insts: Vec<Instance> = Vec::with_capacity(procs.len() / 2);
+        let mut by_root: HashMap<usize, usize> = HashMap::with_capacity(procs.len() / 2);
         for i in 0..procs.len() {
-            let r = root_of(i);
+            let r = if root_cache[i] != usize::MAX {
+                root_cache[i]
+            } else {
+                path_buf.clear();
+                let mut cur = i;
+                for _ in 0..64 {
+                    if root_cache[cur] != usize::MAX {
+                        cur = root_cache[cur];
+                        break;
+                    }
+                    path_buf.push(cur);
+                    let Some(&pi) = index.by_pid.get(&procs[cur].ppid) else {
+                        break;
+                    };
+                    if procs[cur].ppid == 0 || ids[pi].key != ids[cur].key {
+                        break;
+                    }
+                    cur = pi;
+                }
+                for &node in &path_buf {
+                    root_cache[node] = cur;
+                }
+                cur
+            };
             let n = *by_root.entry(r).or_insert_with(|| {
                 let rp = &procs[r];
                 insts.push(Instance {
@@ -447,41 +472,63 @@ impl<'a> ProcessGraph<'a> {
         out
     }
 
+    fn subtree_pids(&self, n: usize, stack: &mut Vec<usize>) -> Vec<u32> {
+        let procs = self.index.procs;
+        let mut out = Vec::with_capacity(self.insts[n].members.len());
+        stack.clear();
+        stack.push(n);
+        let mut guard = 0;
+        while let Some(c) = stack.pop() {
+            guard += 1;
+            if guard > 4096 {
+                break;
+            }
+            if self.insts[c].protected {
+                continue;
+            }
+            out.extend(self.insts[c].members.iter().map(|&i| procs[i].pid));
+            stack.extend(self.insts[c].kids.iter().copied());
+        }
+        out
+    }
+
     /// Compute ownership lineage for every instance in the graph.
     pub fn lineage(&self) -> Vec<Lineage> {
         let procs = self.index.procs;
-        (0..self.insts.len())
-            .map(|n| {
-                let it = &self.insts[n];
-                let rp = &procs[it.root];
-                let owner = if it.protected {
-                    Owner::Protected
-                } else if let Some(label) = self.service_main(n) {
-                    Owner::Service {
-                        unit: rp.launcher.unit.clone().unwrap_or_default(),
-                        label,
-                    }
-                } else if self.left_behind(n) {
-                    Owner::Detached
-                } else if self.detached(n) {
-                    Owner::Session
-                } else {
-                    Owner::Owned(self.opener(n).map(|c| self.insts[c].label.clone()))
-                };
-                Lineage {
-                    pid: rp.pid,
-                    create_time: rp.create_time,
-                    label: it.label.clone(),
-                    kind: it.kind,
-                    owner,
-                    window: it.window,
-                    agent_cli: identity::is_agent_cli(rp),
-                    members: it.members.iter().map(|&i| procs[i].pid).collect(),
-                    kill: self.subtree(n).into_iter().map(|i| procs[i].pid).collect(),
-                    cpu_secs: it.cpu_secs,
+        let mut stack = Vec::with_capacity(32);
+        let mut out = Vec::with_capacity(self.insts.len());
+        for (n, it) in self.insts.iter().enumerate() {
+            let rp = &procs[it.root];
+            let owner = if it.protected {
+                Owner::Protected
+            } else if let Some(label) = self.service_main(n) {
+                Owner::Service {
+                    unit: rp.launcher.unit.clone().unwrap_or_default(),
+                    label,
                 }
-            })
-            .collect()
+            } else if self.detached(n) {
+                if !self.session_app(n) {
+                    Owner::Detached
+                } else {
+                    Owner::Session
+                }
+            } else {
+                Owner::Owned(self.opener(n).map(|c| self.insts[c].label.clone()))
+            };
+            out.push(Lineage {
+                pid: rp.pid,
+                create_time: rp.create_time,
+                label: it.label.clone(),
+                kind: it.kind,
+                owner,
+                window: it.window,
+                agent_cli: identity::is_agent_cli(rp),
+                members: it.members.iter().map(|&i| procs[i].pid).collect(),
+                kill: self.subtree_pids(n, &mut stack),
+                cpu_secs: it.cpu_secs,
+            });
+        }
+        out
     }
 }
 

@@ -75,10 +75,28 @@ impl StealKind {
     }
 }
 
+fn contains_ascii_ci(hay: &str, needle_lower: &[u8]) -> bool {
+    let h = hay.as_bytes();
+    if needle_lower.is_empty() || h.len() < needle_lower.len() {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let last = h.len() - needle_lower.len();
+    for i in 0..=last {
+        let b = h[i];
+        if (b == first_lo || b == first_hi)
+            && h[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Helper de credencial do Git/gh que, quando trava, gira um núcleo inteiro sem alocar RAM.
 pub fn is_credential_helper(cmdline: &str) -> bool {
-    let c = cmdline.to_ascii_lowercase();
-    c.contains("git-credential") || c.contains("gh auth git-credential")
+    contains_ascii_ci(cmdline, b"git-credential")
 }
 
 /// Chrome/Chromium renderizando com SwiftShader: WebGL emulado no processador.
@@ -87,7 +105,7 @@ pub fn is_credential_helper(cmdline: &str) -> bool {
 /// `--use-angle=swiftshader-webgl` — 12 núcleos do 9800X3D desenhando triângulos
 /// enquanto a 4070 Ti marcava 11%. Na lista parecia "chrome comendo CPU do nada".
 pub fn is_software_gpu(cmdline: &str) -> bool {
-    cmdline.to_ascii_lowercase().contains("swiftshader")
+    contains_ascii_ci(cmdline, b"swiftshader")
 }
 
 /// Por que esta linha disputa CPU de um jogo mesmo com pouca RAM.
@@ -105,10 +123,10 @@ pub fn steal_kind(
         return Some(StealKind::Leftover);
     }
     let cores = cores(cpu_machine_pct, ncpu);
-    if is_software_gpu(cmdline) && cores >= 0.6 {
+    if cores >= 0.6 && is_software_gpu(cmdline) {
         return Some(StealKind::SoftwareGpu);
     }
-    if is_credential_helper(cmdline) && (cores >= 0.25 || (age_secs >= 600 && cores >= 0.15)) {
+    if (cores >= 0.25 || (age_secs >= 600 && cores >= 0.15)) && is_credential_helper(cmdline) {
         return Some(StealKind::CredentialSpin);
     }
     const MB: u64 = 1024 * 1024;
@@ -497,5 +515,31 @@ mod tests {
         let text = banner_for(&Snapshot::default(), &thieves, Locale::English).expect("banner");
         assert_eq!(text, "Contention: RamDog (CPU with little RAM).");
         assert_eq!(StealKind::CheapCpu.chip_for(Locale::English), "CPU hog");
+    }
+
+    #[test]
+    fn steal_kind_short_circuits_idle_and_detects_mixed_case_patterns() {
+        // Below core threshold: SwiftShader and git-credential do not fire
+        assert_eq!(
+            steal_kind(false, "--use-angle=SwiftShader-WebGL", 0.5, 512 * 1024 * 1024, 16, 10),
+            None
+        );
+        assert_eq!(
+            steal_kind(false, "GH AUTH GIT-CREDENTIAL helper", 0.5, 512 * 1024 * 1024, 16, 10),
+            None
+        );
+        // Above thresholds: case-insensitive detection fires
+        assert_eq!(
+            steal_kind(false, "--use-angle=SwiftShader-WebGL", 5.0, 512 * 1024 * 1024, 16, 10),
+            Some(StealKind::SoftwareGpu)
+        );
+        assert_eq!(
+            steal_kind(false, "GH AUTH GIT-CREDENTIAL helper", 2.0, 512 * 1024 * 1024, 16, 10),
+            Some(StealKind::CredentialSpin)
+        );
+        assert_eq!(
+            steal_kind(false, "gh auth git-credential", 1.0, 512 * 1024 * 1024, 16, 600),
+            Some(StealKind::CredentialSpin)
+        );
     }
 }

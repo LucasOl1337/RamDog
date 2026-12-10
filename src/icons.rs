@@ -163,6 +163,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 /// O `Snapshot` do sampler já traz o ícone de todo processo vivo, mas a Partida precisa do
 /// ícone de coisa que *não* está rodando — e `SHGetFileInfoW` custa milissegundos por
 /// arquivo. Numa lista de 366 entradas isso travaria a UI por meio segundo a cada refresh.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct IconBank {
     tex: HashMap<String, Option<egui::TextureHandle>>,
     pending: HashSet<String>,
@@ -170,11 +171,12 @@ pub struct IconBank {
     done: Receiver<(String, Option<RgbaIcon>)>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl IconBank {
     pub fn new() -> Self {
         let (req, req_rx) = channel::<String>();
         let (done_tx, done) = channel::<(String, Option<RgbaIcon>)>();
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("ramdog-icons".into())
             .spawn(move || {
                 init_com_for_shell();
@@ -185,7 +187,9 @@ impl IconBank {
                     }
                 }
             })
-            .expect("spawn icon thread");
+        {
+            eprintln!("ramdog: failed to spawn icon thread: {err}");
+        }
         Self {
             tex: HashMap::new(),
             pending: HashSet::new(),
@@ -230,4 +234,5 @@ fn init_com_for_shell() {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn init_com_for_shell() {}

@@ -22,6 +22,7 @@ impl Drains {
         }
     }
 
+    #[allow(dead_code)]
     pub fn snapshot_json(&mut self) -> serde_json::Value {
         let inventory = startup_linux::scan().unwrap_or_default();
         let services = inventory

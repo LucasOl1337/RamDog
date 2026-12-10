@@ -479,6 +479,7 @@ fn run_helper(op: &str) -> Result<String, String> {
 }
 
 /// Executa uma limpeza e devolve a frase para o toast.
+#[allow(dead_code)]
 pub fn apply(t: &Target) -> Result<String, String> {
     apply_for(t, Locale::Portuguese)
 }
@@ -520,6 +521,7 @@ pub fn apply_for(t: &Target, locale: Locale) -> Result<String, String> {
     }
 }
 
+#[allow(dead_code)]
 fn done_msg(name: &str, freed: u64, removed: u64, failed: u64) -> String {
     done_msg_for(name, freed, removed, failed, Locale::Portuguese)
 }

@@ -20,7 +20,7 @@ pub fn fmt_num(v: f64, decimals: usize, locale: Locale) -> String {
     out.push_str(sign);
     let digits: Vec<char> = unsigned.chars().collect();
     for (i, c) in digits.iter().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(group);
         }
         out.push(*c);
