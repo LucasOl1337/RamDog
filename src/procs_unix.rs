@@ -1733,4 +1733,250 @@ mod tests {
         assert!(pid_matches_in(&procfs, boot_time, 100, 42, 0));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    #[ignore = "micro-benchmark; run with cargo test --release bench_procfs_ -- --ignored --nocapture"]
+    fn bench_procfs_refresh_and_parsers() {
+        fn percentiles_ms(mut samples: Vec<f64>) -> (f64, f64) {
+            samples.sort_by(|a, b| a.total_cmp(b));
+            let p50 = samples[samples.len() / 2];
+            let p95 = samples[((samples.len() as f64 * 0.95) as usize).min(samples.len() - 1)];
+            (p50, p95)
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "ramdog-bench-procfs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proc_root = base.join("proc");
+        let sys_root = base.join("sys");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::create_dir_all(sys_root.join("block/zram0")).unwrap();
+        std::fs::write(proc_root.join("stat"), "cpu 0 0 0 0\nbtime 1700000000\n").unwrap();
+        std::fs::write(proc_root.join("uptime"), "86400.50 12000.00\n").unwrap();
+        let meminfo = concat!(
+            "MemTotal:       62914560 kB\n",
+            "MemFree:         4194304 kB\n",
+            "MemAvailable:   25165824 kB\n",
+            "Buffers:         1048576 kB\n",
+            "Cached:         16777216 kB\n",
+            "SwapCached:        65536 kB\n",
+            "Active:         20971520 kB\n",
+            "Inactive:       12582912 kB\n",
+            "SwapTotal:       8388608 kB\n",
+            "SwapFree:        4194304 kB\n",
+            "Dirty:             16384 kB\n",
+            "Writeback:             0 kB\n",
+            "AnonPages:      18874368 kB\n",
+            "Mapped:          4194304 kB\n",
+            "Shmem:           2097152 kB\n",
+            "KReclaimable:    2097152 kB\n",
+            "Slab:            3145728 kB\n",
+            "SReclaimable:    2097152 kB\n",
+            "SUnreclaim:      1048576 kB\n",
+            "KernelStack:       65536 kB\n",
+            "PageTables:       262144 kB\n",
+            "SecPageTables:     32768 kB\n",
+            "Percpu:            65536 kB\n",
+            "VmallocUsed:      524288 kB\n",
+            "CommitLimit:    39845888 kB\n",
+            "Committed_AS:   32000000 kB\n",
+        );
+        std::fs::write(proc_root.join("meminfo"), meminfo).unwrap();
+        std::fs::write(
+            sys_root.join("block/zram0/mm_stat"),
+            "2147483648 536870912 600000000 0 0 0 0 0\n",
+        )
+        .unwrap();
+
+        let smaps_sample = concat!(
+            "55a123400000-7fff98765000 ---p 00000000 00:00 0 [rollup]\n",
+            "Rss:              262144 kB\n",
+            "Pss:              196608 kB\n",
+            "Pss_Dirty:        131072 kB\n",
+            "Pss_Anon:         131072 kB\n",
+            "Pss_File:          65536 kB\n",
+            "Pss_Shmem:             0 kB\n",
+            "Shared_Clean:      65536 kB\n",
+            "Shared_Dirty:      16384 kB\n",
+            "Private_Clean:     49152 kB\n",
+            "Private_Dirty:    131072 kB\n",
+            "Referenced:       200000 kB\n",
+            "Anonymous:        131072 kB\n",
+            "Swap:              16384 kB\n",
+            "SwapPss:           16384 kB\n",
+            "Locked:                0 kB\n",
+        );
+
+        let names = [
+            "chrome",
+            "node",
+            "python3",
+            "rustc",
+            "cargo",
+            "claude",
+            "foot",
+            "systemd",
+            "kworker/u32:1",
+            "brave",
+        ];
+        const PROCS: u32 = 400;
+        let mut stat_lines = Vec::with_capacity(PROCS as usize);
+        for i in 0..PROCS {
+            let pid = 1000 + i;
+            let ppid = if i < 10 { 1 } else { 1000 + (i % 10) };
+            let comm = names[(i as usize) % names.len()];
+            let is_kthread = comm.starts_with("kworker");
+            let (vsize, rss_pages) = if is_kthread {
+                (0u64, 0u64)
+            } else {
+                (500_000_000 + u64::from(i) * 4096, 10_000 + u64::from(i) * 16)
+            };
+            let dir = proc_root.join(pid.to_string());
+            std::fs::create_dir_all(dir.join("fd")).unwrap();
+            let line = format!(
+                "{pid} ({comm}) S {ppid} {pid} 1 0 -1 4194304 100 0 10 0 {} {} 5 2 20 0 8 0 {} {vsize} {rss_pages} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0\n",
+                500 + i * 3,
+                100 + i,
+                1000 + i * 10
+            );
+            std::fs::write(dir.join("stat"), &line).unwrap();
+            stat_lines.push(line);
+            if !is_kthread {
+                std::fs::write(
+                    dir.join("statm"),
+                    format!("{} {} 2000 0 0 0 0\n", vsize / 4096, rss_pages),
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.join("io"),
+                    format!("rchar: 1000\nwchar: 2000\nsyscr: 50\nsyscw: 40\nread_bytes: {}\nwrite_bytes: {}\n", i * 4096, i * 2048),
+                )
+                .unwrap();
+                std::fs::write(dir.join("smaps_rollup"), smaps_sample).unwrap();
+                std::fs::write(
+                    dir.join("cmdline"),
+                    format!("/usr/bin/{comm}\0--worker={i}\0--project=/home/lho/Projects/RamDog\0"),
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.join("cgroup"),
+                    "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-bench.scope\n",
+                )
+                .unwrap();
+                for fd in 0..4 {
+                    std::fs::write(dir.join(format!("fd/{fd}")), "").unwrap();
+                }
+            }
+        }
+
+        let procfs = ProcFs::new(proc_root, sys_root);
+        let mut sampler = Sampler::with_procfs(procfs.clone(), 16.0, 100, 4096);
+        // Warmup so static caches are populated (steady-state refresh)
+        for _ in 0..5 {
+            std::hint::black_box(sampler.sample());
+        }
+
+        let mut sample_times = Vec::with_capacity(60);
+        for _ in 0..60 {
+            let t0 = Instant::now();
+            let rows = sampler.sample();
+            sample_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(rows.len(), PROCS as usize);
+            std::hint::black_box(rows);
+        }
+        let (s_p50, s_p95) = percentiles_ms(sample_times);
+
+        // Micro-bench pure parsers: parse_stat (400 lines × 25 = 10,000 parses) + parse_smaps_rollup (1,000 parses) + mem_status_in (500 calls)
+        let mut parse_stat_times = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..25 {
+                for line in &stat_lines {
+                    if let Some(st) = parse_stat(std::hint::black_box(line)) {
+                        acc = acc.wrapping_add(st.utime).wrapping_add(st.rss_pages);
+                    }
+                }
+            }
+            parse_stat_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(acc);
+        }
+        let (ps_p50, ps_p95) = percentiles_ms(parse_stat_times);
+
+        let mut smaps_times = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..2_000 {
+                if let Some((priv_b, pss, swap)) =
+                    parse_smaps_rollup(std::hint::black_box(smaps_sample))
+                {
+                    acc = acc.wrapping_add(priv_b).wrapping_add(pss).wrapping_add(swap);
+                }
+            }
+            smaps_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(acc);
+        }
+        let (sm_p50, sm_p95) = percentiles_ms(smaps_times);
+
+        let mut mem_times = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..100 {
+                let ms = mem_status_in(std::hint::black_box(&procfs));
+                acc = acc.wrapping_add(ms.total_phys).wrapping_add(ms.avail_phys);
+            }
+            mem_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(acc);
+        }
+        let (m_p50, m_p95) = percentiles_ms(mem_times);
+
+        // Also benchmark refresh_cached_reads selection over 800 candidates (100 calls)
+        let candidates: Vec<(ProcessKey, u64)> = (0..800u32)
+            .map(|i| ((1000 + i, u64::from(i) * 10), u64::from(i) * 4096))
+            .collect();
+        let mut rcr_times = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let mut cache: HashMap<ProcessKey, CachedRead<u32>> = candidates
+                .iter()
+                .enumerate()
+                .map(|(idx, (k, _))| {
+                    (
+                        *k,
+                        CachedRead {
+                            value: Some(idx as u32),
+                            at: Instant::now() - Duration::from_secs(10 + (idx % 20) as u64),
+                        },
+                    )
+                })
+                .collect();
+            let now = Instant::now();
+            let t0 = Instant::now();
+            for _ in 0..100 {
+                refresh_cached_reads(
+                    &mut cache,
+                    std::hint::black_box(&candidates),
+                    now,
+                    Duration::from_secs(5),
+                    96,
+                    1005,
+                    |pid| Some(pid),
+                );
+            }
+            rcr_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(cache.len());
+        }
+        let (rcr_p50, rcr_p95) = percentiles_ms(rcr_times);
+
+        println!("BENCH_RAMDOG procfs_sample_400procs p50={s_p50:.3}ms p95={s_p95:.3}ms");
+        println!("BENCH_RAMDOG parse_stat_10k p50={ps_p50:.3}ms p95={ps_p95:.3}ms");
+        println!("BENCH_RAMDOG parse_smaps_rollup_2k p50={sm_p50:.3}ms p95={sm_p95:.3}ms");
+        println!("BENCH_RAMDOG mem_status_in_100x p50={m_p50:.3}ms p95={m_p95:.3}ms");
+        println!("BENCH_RAMDOG refresh_cached_reads_800x100 p50={rcr_p50:.3}ms p95={rcr_p95:.3}ms");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

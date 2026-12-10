@@ -692,3 +692,310 @@ fn category_view_largest_now_and_reclassify_stay_consistent() {
         Some(&(400 * MB, 1))
     );
 }
+
+#[test]
+#[ignore = "micro-benchmark; run with cargo test --release bench_process_refresh_pipeline -- --ignored --nocapture"]
+fn bench_process_refresh_pipeline() {
+    use std::time::Instant;
+    use crate::process_graph::ProcessGraph;
+
+    fn percentiles_ms(mut samples: Vec<f64>) -> (f64, f64) {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let p50 = samples[samples.len() / 2];
+        let p95 = samples[((samples.len() as f64 * 0.95) as usize).min(samples.len() - 1)];
+        (p50, p95)
+    }
+
+    // Build 800 realistic desktop processes (browsers, AI agents, dev tools, games, daemons, trees).
+    const N: u32 = 800;
+    let mut procs = Vec::with_capacity(N as usize);
+    let templates: [(&str, &str, &str, Option<&str>, Option<&str>); 10] = [
+        (
+            "chrome",
+            "/opt/google/chrome/chrome",
+            "/opt/google/chrome/chrome --type=renderer --field-trial-handle=123",
+            None,
+            Some("app-chrome-1000.scope"),
+        ),
+        (
+            "claude",
+            "/usr/local/bin/claude",
+            "claude --dangerously-skip-permissions --model opus",
+            Some("Claude Code"),
+            Some("app-foot-1001.scope"),
+        ),
+        (
+            "node",
+            "/usr/bin/node",
+            "/usr/bin/node /home/lho/Projects/nexsales/node_modules/@modelcontextprotocol/server.js",
+            Some("Claude Code"),
+            Some("app-foot-1001.scope"),
+        ),
+        (
+            "python3",
+            "/home/lho/Projects/sussurro/.venv/bin/python3",
+            "/home/lho/Projects/sussurro/.venv/bin/python3 -m sussurro.worker",
+            None,
+            Some("sussurro.service"),
+        ),
+        (
+            "rustc",
+            "/usr/bin/rustc",
+            "rustc --crate-name ramdog --edition=2021 src/main.rs",
+            None,
+            Some("app-foot-1002.scope"),
+        ),
+        (
+            "systemd-journald",
+            "/usr/lib/systemd/systemd-journald",
+            "/usr/lib/systemd/systemd-journald",
+            None,
+            Some("systemd-journald.service"),
+        ),
+        (
+            "Overwatch.exe",
+            "/home/lho/.local/share/Steam/steamapps/common/Overwatch/Overwatch.exe",
+            "Z:\\home\\lho\\.local\\share\\Steam\\steamapps\\compatdata\\2357570\\pfx\\Overwatch.exe",
+            None,
+            Some("app-steam-1006.scope"),
+        ),
+        (
+            "brave",
+            "/usr/lib/brave-bin/brave",
+            "/usr/lib/brave-bin/brave --type=gpu-process",
+            None,
+            Some("app-brave-1007.scope"),
+        ),
+        (
+            "foot",
+            "/usr/bin/foot",
+            "/usr/bin/foot -e tmux attach",
+            None,
+            Some("app-foot-1008.scope"),
+        ),
+        (
+            "kworker/u32:4",
+            "",
+            "",
+            None,
+            None,
+        ),
+    ];
+
+    for i in 0..N {
+        let pid = 1000 + i;
+        let (name, exe, cmd, agent, unit) = templates[(i as usize) % templates.len()];
+        // Build multi-level trees: roots at 1000..1020, deeper children below
+        let ppid = if i < 20 {
+            1
+        } else if i < 160 {
+            1000 + (i % 20)
+        } else {
+            1000 + 20 + (i % 140)
+        };
+        let mut p = ProcInfo {
+            pid,
+            ppid,
+            raw_ppid: ppid,
+            name: name.into(),
+            name_lower: name.to_lowercase(),
+            exe_path: exe.into(),
+            cmdline: cmd.into(),
+            private_ws: (20 + u64::from(i % 500)) * MB,
+            working_set: (30 + u64::from(i % 600)) * MB,
+            commit: (40 + u64::from(i % 700)) * MB,
+            cpu_pct: (i % 100) as f32 * 0.4,
+            cpu_raw_pct: (i % 100) as f32 * 0.4,
+            cpu_secs: (i as f64) * 1.5,
+            disk_bps: (i as f64) * 1024.0,
+            create_time: NOW_FT - 10_000_000 * (i64::from(i) + 120),
+            has_window: i % 25 == 0,
+            focused: i == 0,
+            ..ProcInfo::default()
+        };
+        if let Some(a) = agent {
+            p.launcher.agent = Some(a.into());
+        }
+        if let Some(u) = unit {
+            p.launcher.unit = Some(u.into());
+        }
+        procs.push(p);
+    }
+
+    let overrides = BTreeMap::new();
+    let overrides_hm: HashMap<String, Category> = HashMap::new();
+    let mem = MemStatus {
+        total_phys: 64_000 * MB,
+        avail_phys: 24_000 * MB,
+        ..MemStatus::default()
+    };
+    let kernel = KernelMem {
+        ok: true,
+        ..KernelMem::default()
+    };
+    let sys = SysSample {
+        cpu_pct: Some(55.0),
+        load1: Some(4.2),
+        ..SysSample::default()
+    };
+
+    // 1. categories::classify (800 procs)
+    for _ in 0..5 {
+        std::hint::black_box(crate::categories::classify(&procs, &overrides_hm));
+    }
+    let mut classify_times = Vec::with_capacity(60);
+    for _ in 0..60 {
+        let t0 = Instant::now();
+        let cats = crate::categories::classify(std::hint::black_box(&procs), &overrides_hm);
+        classify_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        std::hint::black_box(cats);
+    }
+    let (cl_p50, cl_p95) = percentiles_ms(classify_times);
+
+    // 2. ProcessGraph::build + lineage (800 procs)
+    let cats_map = crate::categories::classify(&procs, &overrides_hm);
+    for _ in 0..5 {
+        let g = ProcessGraph::build(&procs, &|_| false, &|pid| {
+            cats_map.get(&pid).copied().unwrap_or(Category::Other)
+        });
+        std::hint::black_box(g.lineage());
+    }
+    let mut graph_times = Vec::with_capacity(60);
+    for _ in 0..60 {
+        let t0 = Instant::now();
+        let g = ProcessGraph::build(
+            std::hint::black_box(&procs),
+            &|_| false,
+            &|pid| cats_map.get(&pid).copied().unwrap_or(Category::Other),
+        );
+        let lin = g.lineage();
+        graph_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        std::hint::black_box(lin);
+    }
+    let (gr_p50, gr_p95) = percentiles_ms(graph_times);
+
+    // 3. ProcessTable::ingest (indexes + classify + subtrees)
+    let mut table = ProcessTable::new(16, MemMetric::Private, Locale::Portuguese);
+    for _ in 0..5 {
+        table.ingest(
+            procs.clone(),
+            mem.clone(),
+            kernel.clone(),
+            &sys,
+            &overrides,
+            MemMetric::Private,
+            Locale::Portuguese,
+        );
+    }
+    let mut ingest_times = Vec::with_capacity(60);
+    for _ in 0..60 {
+        let batch = procs.clone();
+        let t0 = Instant::now();
+        table.ingest(
+            std::hint::black_box(batch),
+            mem.clone(),
+            kernel.clone(),
+            &sys,
+            &overrides,
+            MemMetric::Private,
+            Locale::Portuguese,
+        );
+        table.ensure_derived(NOW_FT);
+        ingest_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        std::hint::black_box(table.derived().metric_total);
+    }
+    let (in_p50, in_p95) = percentiles_ms(ingest_times);
+
+    // 4. Grouped List rebuild (RAM + Steal sort)
+    let vs_grouped = ViewState {
+        view: ViewMode::List,
+        group_apps: true,
+        sort: SortKey::Ram,
+        sort_desc: true,
+        ..ViewState::default()
+    };
+    let mut grouped_times = Vec::with_capacity(60);
+    for _ in 0..60 {
+        table.invalidate();
+        let t0 = Instant::now();
+        let rows = table.rows_for_frame(false, &vs_grouped.as_view(), NOW_FT);
+        grouped_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        std::hint::black_box(rows.len());
+    }
+    let (gp_p50, gp_p95) = percentiles_ms(grouped_times);
+
+    // 5. Flat List sort by RAM & by Steal
+    let vs_flat_ram = ViewState {
+        view: ViewMode::List,
+        group_apps: false,
+        sort: SortKey::Ram,
+        sort_desc: true,
+        ..ViewState::default()
+    };
+    let mut flat_times = Vec::with_capacity(60);
+    for _ in 0..60 {
+        table.invalidate();
+        let t0 = Instant::now();
+        let rows = table.rows_for_frame(false, &vs_flat_ram.as_view(), NOW_FT);
+        flat_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        std::hint::black_box(rows.len());
+    }
+    let (fl_p50, fl_p95) = percentiles_ms(flat_times);
+
+    // 6. Tree view fully expanded
+    let vs_tree = ViewState {
+        view: ViewMode::Tree,
+        sort: SortKey::Ram,
+        sort_desc: true,
+        expanded: (1000..1000 + N).collect(),
+        ..ViewState::default()
+    };
+    let mut tree_times = Vec::with_capacity(60);
+    for _ in 0..60 {
+        table.invalidate();
+        let t0 = Instant::now();
+        let rows = table.rows_for_frame(false, &vs_tree.as_view(), NOW_FT);
+        tree_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        std::hint::black_box(rows.len());
+    }
+    let (tr_p50, tr_p95) = percentiles_ms(tree_times);
+
+    // 7. Search filter across 800 procs
+    let vs_search = ViewState {
+        view: ViewMode::List,
+        group_apps: true,
+        search: "nexsales".into(),
+        ..ViewState::default()
+    };
+    let mut search_times = Vec::with_capacity(60);
+    for _ in 0..60 {
+        table.invalidate();
+        let t0 = Instant::now();
+        let rows = table.rows_for_frame(false, &vs_search.as_view(), NOW_FT);
+        search_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        std::hint::black_box(rows.len());
+    }
+    let (sr_p50, sr_p95) = percentiles_ms(search_times);
+
+    // 8. Hover reconcile on grouped List
+    table.invalidate();
+    let _ = table.rows_for_frame(false, &vs_grouped.as_view(), NOW_FT);
+    let mut reconcile_times = Vec::with_capacity(60);
+    for _ in 0..60 {
+        table.row_cache.snapshot_changed();
+        let t0 = Instant::now();
+        let rows = table.rows_for_frame(true, &vs_grouped.as_view(), NOW_FT);
+        reconcile_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        std::hint::black_box(rows.len());
+    }
+    let (rc_p50, rc_p95) = percentiles_ms(reconcile_times);
+
+    println!("BENCH_RAMDOG classify_800 p50={cl_p50:.3}ms p95={cl_p95:.3}ms");
+    println!("BENCH_RAMDOG process_graph_800 p50={gr_p50:.3}ms p95={gr_p95:.3}ms");
+    println!("BENCH_RAMDOG table_ingest_800 p50={in_p50:.3}ms p95={in_p95:.3}ms");
+    println!("BENCH_RAMDOG table_grouped_list_800 p50={gp_p50:.3}ms p95={gp_p95:.3}ms");
+    println!("BENCH_RAMDOG table_flat_list_800 p50={fl_p50:.3}ms p95={fl_p95:.3}ms");
+    println!("BENCH_RAMDOG table_tree_expanded_800 p50={tr_p50:.3}ms p95={tr_p95:.3}ms");
+    println!("BENCH_RAMDOG table_search_800 p50={sr_p50:.3}ms p95={sr_p95:.3}ms");
+    println!("BENCH_RAMDOG table_hover_reconcile_800 p50={rc_p50:.3}ms p95={rc_p95:.3}ms");
+}
