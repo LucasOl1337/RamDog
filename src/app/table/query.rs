@@ -60,6 +60,34 @@ pub(in crate::app) fn metric_available(metric: MemMetric, p: &ProcInfo) -> bool 
     true
 }
 
+fn contains_ci_lower(hay: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if hay.is_empty() {
+        return false;
+    }
+    if hay.is_ascii() && needle_lower.is_ascii() {
+        let h = hay.as_bytes();
+        let n = needle_lower.as_bytes();
+        if h.len() < n.len() {
+            return false;
+        }
+        let first_lo = n[0];
+        let first_hi = first_lo.to_ascii_uppercase();
+        for i in 0..=h.len() - n.len() {
+            let b = h[i];
+            if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+        }
+        false
+    } else {
+        hay.to_lowercase().contains(needle_lower)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn matches_process(
     p: &ProcInfo,
     cat: Category,
@@ -68,6 +96,7 @@ pub(super) fn matches_process(
     resources: &ResourceFilter,
     grouped: bool,
     search_lower: &str,
+    search_pid: Option<u32>,
 ) -> bool {
     if !cat_enabled.contains(&cat) {
         return false;
@@ -76,18 +105,15 @@ pub(super) fn matches_process(
         return false;
     }
     if !search_lower.is_empty() {
-        let pid_s = p.pid.to_string();
-        let id = identity::of(p);
         let hit = p.name_lower.contains(search_lower)
-            || id.label.to_lowercase().contains(search_lower)
-            || pid_s == search_lower
-            || p.exe_path.to_lowercase().contains(search_lower)
-            || p.cmdline.to_lowercase().contains(search_lower)
-            || p.launcher.short().to_lowercase().contains(search_lower)
+            || search_pid == Some(p.pid)
+            || contains_ci_lower(&p.exe_path, search_lower)
+            || contains_ci_lower(&p.cmdline, search_lower)
             || p.window_title
                 .as_deref()
-                .map(|t| t.to_lowercase().contains(search_lower))
-                .unwrap_or(false);
+                .is_some_and(|t| contains_ci_lower(t, search_lower))
+            || contains_ci_lower(&p.launcher.short(), search_lower)
+            || contains_ci_lower(&identity::of(p).label, search_lower);
         if !hit {
             return false;
         }

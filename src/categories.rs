@@ -1,6 +1,7 @@
 //! Classificação de processos em categorias (regras + herança do pai + override do usuário).
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -115,6 +116,7 @@ const AI_NAMES: &[&str] = &[
     "zcode",
     "continue",
 ];
+#[cfg(test)]
 const AI_CMD_HINTS: &[&str] = &[
     "\\.claude\\",
     "/.claude/",
@@ -728,70 +730,225 @@ const SYSTEM_NAMES: &[&str] = &[
     "snapd",
 ];
 
+#[derive(Clone, Copy)]
+struct NameFlags {
+    high: Option<Category>,
+    dev: bool,
+    system: bool,
+    generic: bool,
+    browser: bool,
+}
+
+struct CategoryTables {
+    by_name: HashMap<&'static str, NameFlags>,
+}
+
+fn tables() -> &'static CategoryTables {
+    static TABLES: OnceLock<CategoryTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut by_name: HashMap<&'static str, NameFlags> = HashMap::with_capacity(512);
+        let empty = || NameFlags {
+            high: None,
+            dev: false,
+            system: false,
+            generic: false,
+            browser: false,
+        };
+        // Insert high-priority categories in reverse priority order: AI > Browser > Games > Personal.
+        for &n in PERSONAL_NAMES {
+            by_name.entry(n).or_insert_with(empty).high = Some(Category::Personal);
+        }
+        for &n in GAMES_NAMES {
+            by_name.entry(n).or_insert_with(empty).high = Some(Category::Games);
+        }
+        for &n in BROWSER_NAMES {
+            let e = by_name.entry(n).or_insert_with(empty);
+            e.high = Some(Category::Browser);
+            e.browser = true;
+        }
+        for &n in AI_NAMES {
+            by_name.entry(n).or_insert_with(empty).high = Some(Category::Ai);
+        }
+        for &n in DEV_NAMES {
+            by_name.entry(n).or_insert_with(empty).dev = true;
+        }
+        for &n in SYSTEM_NAMES {
+            by_name.entry(n).or_insert_with(empty).system = true;
+        }
+        for &n in GENERIC_HOSTS {
+            by_name.entry(n).or_insert_with(empty).generic = true;
+        }
+        CategoryTables { by_name }
+    })
+}
+
+fn has_ai_cmd_hint(cmd_lower: &str) -> bool {
+    let bytes = cmd_lower.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        let tail = &bytes[i..];
+        let matched = match b {
+            b'\\' => {
+                tail.starts_with(b"\\.claude\\")
+                    || tail.starts_with(b"\\.codex\\")
+                    || tail.starts_with(b"\\.grok\\")
+                    || tail.starts_with(b"\\mcp\\")
+                    || tail.starts_with(b"\\.cursor\\")
+                    || tail.starts_with(b"\\.pi\\")
+                    || tail.starts_with(b"\\claude")
+                    || tail.starts_with(b"\\codex")
+                    || tail.starts_with(b"\\grok")
+                    || tail.starts_with(b"\\.hermes\\")
+                    || tail.starts_with(b"\\orca\\")
+            }
+            b'/' => tail.starts_with(b"/.claude/") || tail.starts_with(b"/.codex/"),
+            b'@' => tail.starts_with(b"@anthropic") || tail.starts_with(b"@google/gemini"),
+            b'-' => tail.starts_with(b"-mcp"),
+            b'9' => tail.starts_with(b"9router"),
+            b'a' => tail.starts_with(b"anthropic"),
+            b'b' => tail.starts_with(b"browser-use"),
+            b'c' => {
+                tail.starts_with(b"claude-code")
+                    || tail.starts_with(b"codex")
+                    || tail.starts_with(b"cursor-server")
+                    || tail.starts_with(b"claude extensions")
+                    || tail.starts_with(b"computer-use")
+                    || tail.starts_with(b"cua-driver")
+            }
+            b'g' => tail.starts_with(b"grok") || tail.starts_with(b"gemini-cli"),
+            b'h' => tail.starts_with(b"hermes"),
+            b'l' => tail.starts_with(b"langchain") || tail.starts_with(b"llama"),
+            b'm' => {
+                tail.starts_with(b"mcp-")
+                    || tail.starts_with(b"mcp_server")
+                    || tail.starts_with(b"modelcontextprotocol")
+                    || tail.starts_with(b"maestri")
+            }
+            b'o' => {
+                tail.starts_with(b"openai")
+                    || tail.starts_with(b"ollama")
+                    || tail.starts_with(b"opencode")
+                    || tail.starts_with(b"openclaw")
+                    || tail.starts_with(b"orca-terminal")
+            }
+            b'p' => tail.starts_with(b"playwright-mcp"),
+            b'w' => tail.starts_with(b"windsurf") || tail.starts_with(b"windows-mcp"),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_game_path_hint(path_lower: &str) -> bool {
+    let bytes = path_lower.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        let tail = &bytes[i..];
+        let matched = match b {
+            b'/' => tail.starts_with(b"/steam/") || tail.starts_with(b"/steamapps/"),
+            b'\\' => {
+                tail.starts_with(b"\\steam\\")
+                    || tail.starts_with(b"\\steamapps\\")
+                    || tail.starts_with(b"\\epic games\\")
+                    || tail.starts_with(b"\\riot games\\")
+                    || tail.starts_with(b"\\gog galaxy\\")
+                    || tail.starts_with(b"\\ea games\\")
+                    || tail.starts_with(b"\\ubisoft\\")
+                    || tail.starts_with(b"\\battle.net\\")
+                    || tail.starts_with(b"\\xboxgames\\")
+            }
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn lowercase_into(src: &str, buf: &mut String) {
+    buf.clear();
+    if src.is_ascii() {
+        buf.push_str(src);
+        buf.make_ascii_lowercase();
+    } else {
+        buf.push_str(&src.to_lowercase());
+    }
+}
+
 /// Host genérico (shell, runtime, ferramenta) que não diz nada sobre "quem" é o dono do processo.
 pub fn is_generic_host(name_lower: &str) -> bool {
-    in_list(GENERIC_HOSTS, base_name(name_lower))
+    tables()
+        .by_name
+        .get(base_name(name_lower))
+        .is_some_and(|f| f.generic)
 }
 
 fn base_name(name_lower: &str) -> &str {
     name_lower.strip_suffix(".exe").unwrap_or(name_lower)
 }
 
-fn in_list(list: &[&str], b: &str) -> bool {
-    list.contains(&b)
-}
-
 /// Categoria por regra própria (sem olhar o pai). None = genérico / indefinido.
-fn own_rule(p: &ProcInfo, base: &str) -> Option<Category> {
-    if in_list(AI_NAMES, base) {
-        return Some(Category::Ai);
+fn own_rule(
+    p: &ProcInfo,
+    flags: Option<NameFlags>,
+    cmd_buf: &mut String,
+    path_buf: &mut String,
+    path_ready: &mut bool,
+) -> Option<Category> {
+    if let Some(cat) = flags.and_then(|f| f.high) {
+        return Some(cat);
     }
-    if in_list(BROWSER_NAMES, base) {
-        return Some(Category::Browser);
+    if !p.cmdline.is_empty() {
+        lowercase_into(&p.cmdline, cmd_buf);
+        if has_ai_cmd_hint(cmd_buf) {
+            return Some(Category::Ai);
+        }
     }
-    if in_list(GAMES_NAMES, base) {
-        return Some(Category::Games);
+    if !p.exe_path.is_empty() {
+        lowercase_into(&p.exe_path, path_buf);
+        *path_ready = true;
+        if has_game_path_hint(path_buf) {
+            return Some(Category::Games);
+        }
     }
-    if in_list(PERSONAL_NAMES, base) {
-        return Some(Category::Personal);
-    }
-    let cmd = p.cmdline.to_lowercase();
-    if !cmd.is_empty() && AI_CMD_HINTS.iter().any(|h| cmd.contains(h)) {
-        return Some(Category::Ai);
-    }
-    let path = p.exe_path.to_lowercase();
-    if !path.is_empty()
-        && (path.contains("\\steam\\")
-            || path.contains("\\steamapps\\")
-            || path.contains("/steam/")
-            || path.contains("/steamapps/")
-            || path.contains("\\epic games\\")
-            || path.contains("\\riot games\\")
-            || path.contains("\\gog galaxy\\")
-            || path.contains("\\ea games\\")
-            || path.contains("\\ubisoft\\")
-            || path.contains("\\battle.net\\")
-            || path.contains("\\xboxgames\\"))
-    {
-        return Some(Category::Games);
-    }
-    if in_list(DEV_NAMES, base) && !in_list(GENERIC_HOSTS, base) {
-        return Some(Category::Dev);
-    }
-    if in_list(SYSTEM_NAMES, base) && !in_list(GENERIC_HOSTS, base) {
-        return Some(Category::System);
+    if let Some(f) = flags {
+        if !f.generic {
+            if f.dev {
+                return Some(Category::Dev);
+            }
+            if f.system {
+                return Some(Category::System);
+            }
+        }
     }
     None
 }
 
-fn fallback_rule(p: &ProcInfo, base: &str) -> Category {
-    if in_list(DEV_NAMES, base) {
-        return Category::Dev;
+fn fallback_rule(
+    p: &ProcInfo,
+    base: &str,
+    flags: Option<NameFlags>,
+    path_buf: &mut String,
+    path_ready: bool,
+) -> Category {
+    if let Some(f) = flags {
+        if f.dev {
+            return Category::Dev;
+        }
+        if f.system {
+            return Category::System;
+        }
     }
-    if in_list(SYSTEM_NAMES, base) {
-        return Category::System;
-    }
-    let path = p.exe_path.to_lowercase();
+    let path: &str = if p.exe_path.is_empty() {
+        ""
+    } else if path_ready {
+        path_buf.as_str()
+    } else {
+        lowercase_into(&p.exe_path, path_buf);
+        path_buf.as_str()
+    };
     // session 0 no Windows é a sessão de serviços. No Linux o campo começa em 0 quando
     // sysinfo não acha sid — tratar 0 como "sistema" classificava *todo* processo como Sistema.
     if cfg!(windows)
@@ -811,13 +968,10 @@ fn fallback_rule(p: &ProcInfo, base: &str) -> Category {
     {
         return Category::System;
     }
-    if base == "node"
-        || base == "python"
-        || base == "python3"
-        || base == "pythonw"
-        || base == "java"
-        || base == "javaw"
-    {
+    if matches!(
+        base,
+        "node" | "python" | "python3" | "pythonw" | "java" | "javaw"
+    ) {
         return Category::Dev;
     }
     Category::Other
@@ -828,27 +982,48 @@ pub fn classify(
     procs: &[ProcInfo],
     overrides: &HashMap<String, Category>,
 ) -> HashMap<u32, Category> {
-    let idx: HashMap<u32, usize> = procs.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
+    let tbl = tables();
+    let mut idx: HashMap<u32, usize> = HashMap::with_capacity(procs.len());
+    for (i, p) in procs.iter().enumerate() {
+        idx.insert(p.pid, i);
+    }
     let mut result: HashMap<u32, Category> = HashMap::with_capacity(procs.len());
+    let mut cmd_buf = String::with_capacity(256);
+    let mut path_buf = String::with_capacity(128);
     // Ordem topológica simples: resolve recursivamente com memo.
+    #[allow(clippy::too_many_arguments)]
     fn resolve(
         i: usize,
         procs: &[ProcInfo],
         idx: &HashMap<u32, usize>,
         overrides: &HashMap<String, Category>,
+        tbl: &CategoryTables,
         result: &mut HashMap<u32, Category>,
+        cmd_buf: &mut String,
+        path_buf: &mut String,
         depth: usize,
     ) -> Category {
         let p = &procs[i];
         if let Some(c) = result.get(&p.pid) {
             return *c;
         }
-        let base = base_name(&p.name_lower).to_string();
-        let generic = in_list(GENERIC_HOSTS, &base) || in_list(BROWSER_NAMES, &base);
+        let base = base_name(&p.name_lower);
+        let flags = tbl.by_name.get(base).copied();
+        let generic = flags.is_some_and(|f| f.generic || f.browser);
         let mut parent_cat: Option<Category> = None;
         if depth < 64 && p.ppid != 0 && generic {
             if let Some(&pi) = idx.get(&p.ppid) {
-                parent_cat = Some(resolve(pi, procs, idx, overrides, result, depth + 1));
+                parent_cat = Some(resolve(
+                    pi,
+                    procs,
+                    idx,
+                    overrides,
+                    tbl,
+                    result,
+                    cmd_buf,
+                    path_buf,
+                    depth + 1,
+                ));
             }
         }
         let cat = if let Some(c) = overrides.get(&p.name_lower) {
@@ -857,18 +1032,31 @@ pub fn classify(
             // agentes de IA dirigindo navegadores/hosts (node, chrome, conhost...) contam como IA —
             // inclusive quando o pai já morreu e só a impressão digital do ambiente sobrou
             Category::Ai
-        } else if let Some(c) = own_rule(p, &base) {
-            c
         } else {
-            let inherited =
-                parent_cat.filter(|pc| !matches!(pc, Category::System | Category::Other));
-            inherited.unwrap_or_else(|| fallback_rule(p, &base))
+            let mut path_ready = false;
+            if let Some(c) = own_rule(p, flags, cmd_buf, path_buf, &mut path_ready) {
+                c
+            } else {
+                let inherited =
+                    parent_cat.filter(|pc| !matches!(pc, Category::System | Category::Other));
+                inherited.unwrap_or_else(|| fallback_rule(p, base, flags, path_buf, path_ready))
+            }
         };
         result.insert(p.pid, cat);
         cat
     }
     for i in 0..procs.len() {
-        resolve(i, procs, &idx, overrides, &mut result, 0);
+        resolve(
+            i,
+            procs,
+            &idx,
+            overrides,
+            tbl,
+            &mut result,
+            &mut cmd_buf,
+            &mut path_buf,
+            0,
+        );
     }
     result
 }
@@ -982,5 +1170,27 @@ mod locale_tests {
         assert_eq!(Category::Ai.label_for(Locale::English), "AI / Agents");
         assert_eq!(Category::Games.label_for(Locale::English), "Games");
         assert_eq!(Category::Personal.short_for(Locale::English), "Personal");
+    }
+
+    #[test]
+    fn ai_cmd_hint_matcher_covers_every_declared_hint_and_rejects_noise() {
+        for hint in super::AI_CMD_HINTS {
+            let sample = format!("prefix --arg {hint} --tail");
+            assert!(
+                super::has_ai_cmd_hint(&sample),
+                "has_ai_cmd_hint missed declared hint: {hint}"
+            );
+        }
+        for noise in [
+            "",
+            "/usr/bin/rustc --crate-name ramdog src/main.rs",
+            "/usr/lib/systemd/systemd-journald",
+            "/usr/bin/foot -e tmux attach",
+        ] {
+            assert!(
+                !super::has_ai_cmd_hint(noise),
+                "has_ai_cmd_hint falsely matched: {noise}"
+            );
+        }
     }
 }

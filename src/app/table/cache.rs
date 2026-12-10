@@ -102,28 +102,26 @@ impl RowCache {
                 }
             }
         }
-        self.rows = Some(
-            rows.into_iter()
-                .flat_map(|r| match r {
-                    Row::Proc { pid, .. } if !keep.contains(&pid) => Vec::new(),
-                    Row::Proc { pid, depth: 1, .. } if collapsed_singles.contains(&pid) => {
-                        Vec::new()
-                    }
-                    Row::AppHeader { gi } => match group_pids(gi) {
-                        Some([pid]) => vec![Row::Proc {
-                            pid: *pid,
-                            depth: 0,
-                            has_children: false,
-                            expanded: false,
-                            dim: false,
-                        }],
-                        Some(pids) if pids.len() > 1 => vec![Row::AppHeader { gi }],
-                        _ => Vec::new(),
-                    },
-                    other => vec![other],
-                })
-                .collect(),
-        );
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            match r {
+                Row::Proc { pid, .. } if !keep.contains(&pid) => {}
+                Row::Proc { pid, depth: 1, .. } if collapsed_singles.contains(&pid) => {}
+                Row::AppHeader { gi } => match group_pids(gi) {
+                    Some([pid]) => out.push(Row::Proc {
+                        pid: *pid,
+                        depth: 0,
+                        has_children: false,
+                        expanded: false,
+                        dim: false,
+                    }),
+                    Some(pids) if pids.len() > 1 => out.push(Row::AppHeader { gi }),
+                    _ => {}
+                },
+                other => out.push(other),
+            }
+        }
+        self.rows = Some(out);
         self.shown_count = shown_count;
         self.order_frozen = true;
         self.snapshot_dirty = false;

@@ -562,32 +562,49 @@ pub(super) fn calculate_cpu_split(procs: &[ProcInfo], total_cpu: Option<f32>) ->
     })
 }
 
-pub(super) fn calculate_cat_totals(
+pub(super) type CatTotals = HashMap<Category, (u64, usize)>;
+
+pub(super) fn calculate_cat_totals_pair(
     procs: &[ProcInfo],
     cats: &HashMap<u32, Category>,
     metric: MemMetric,
-) -> HashMap<Category, (u64, usize)> {
-    let mut totals: HashMap<Category, (u64, usize)> = HashMap::new();
+) -> (CatTotals, CatTotals, u64) {
+    let mut totals: HashMap<Category, (u64, usize)> = HashMap::with_capacity(Category::ALL.len());
+    let mut private_totals: HashMap<Category, (u64, usize)> =
+        HashMap::with_capacity(Category::ALL.len());
+    let mut metric_total = 0u64;
     for p in procs {
         let cat = cats.get(&p.pid).copied().unwrap_or(Category::Other);
+        let m = metric_of(metric, p);
+        metric_total += m;
         let e = totals.entry(cat).or_default();
-        e.0 += metric_of(metric, p);
+        e.0 += m;
         e.1 += 1;
+        let pe = private_totals.entry(cat).or_default();
+        pe.0 += p.private_ws;
+        pe.1 += 1;
     }
-    totals
+    (totals, private_totals, metric_total)
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn calculate_linux_memory_summary(procs: &[ProcInfo], locale: Locale) -> String {
-    let measured: Vec<_> = procs.iter().filter_map(|p| p.linux_memory).collect();
-    let uss: u64 = measured.iter().map(|m| m.0).sum();
-    let pss: u64 = measured.iter().map(|m| m.1).sum();
+    let mut measured = 0usize;
+    let mut uss = 0u64;
+    let mut pss = 0u64;
+    for p in procs {
+        if let Some((u, ps)) = p.linux_memory {
+            measured += 1;
+            uss += u;
+            pss += ps;
+        }
+    }
     if locale == Locale::Portuguese {
         format!(
             "Processos: {} de RAM · {} privados · leitura de {}/{} processos.\nRAM divide a memória compartilhada; privado conta apenas páginas exclusivas. Leituras ausentes não entram nas somas. A RAM global também inclui o kernel e outras alocações.",
             fmt_gb(pss, locale),
             fmt_gb(uss, locale),
-            measured.len(),
+            measured,
             procs.len()
         )
     } else {
@@ -595,7 +612,7 @@ pub(super) fn calculate_linux_memory_summary(procs: &[ProcInfo], locale: Locale)
             "Processes: {} RAM · {} private · readings for {}/{} processes.\nRAM splits shared memory; private counts exclusive pages only. Missing readings are excluded from sums. Global RAM also includes the kernel and other allocations.",
             fmt_gb(pss, locale),
             fmt_gb(uss, locale),
-            measured.len(),
+            measured,
             procs.len()
         )
     }
@@ -613,12 +630,13 @@ pub(super) fn calculate_largest_now(
     group_apps: bool,
     n: usize,
 ) -> Vec<Largest> {
-    let mut by_key: HashMap<String, Largest> = HashMap::new();
+    let mut by_key: HashMap<String, Largest> = HashMap::with_capacity(procs.len() / 2);
     for p in procs {
-        let key = if group_apps {
-            identity::of(p).key
+        let (key, label) = if group_apps {
+            let id = identity::of(p);
+            (id.key, Some(id.label))
         } else {
-            format!("pid:{}", p.pid)
+            (format!("pid:{}", p.pid), None)
         };
         let bytes = metric_of(metric, p);
         let cat = cats.get(&p.pid).copied().unwrap_or(Category::Other);
@@ -638,11 +656,7 @@ pub(super) fn calculate_largest_now(
         if e.name.is_empty() || bytes > e.top {
             e.top = bytes;
             e.cat = cat;
-            e.name = if group_apps {
-                identity::of(p).label
-            } else {
-                p.name.clone()
-            };
+            e.name = label.unwrap_or_else(|| p.name.clone());
         }
     }
     let mut top: Vec<Largest> = by_key.into_values().collect();

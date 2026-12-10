@@ -71,6 +71,7 @@ pub(super) struct AppGroup {
     pub name_lower: String,
     pub cat: Category,
     pub pids: Vec<u32>,
+    pub min_pid: u32,
     pub ram: u64,
     pub ram_complete: bool,
     pub cpu: f32,
@@ -112,29 +113,56 @@ impl TableView<'_> {
         (self.view as u8).hash(&mut h);
         (self.sort as u8).hash(&mut h);
         self.sort_desc.hash(&mut h);
-        self.search.trim().to_lowercase().hash(&mut h);
+        let trimmed = self.search.trim();
+        if trimmed.is_ascii() {
+            trimmed.len().hash(&mut h);
+            for b in trimmed.bytes() {
+                b.to_ascii_lowercase().hash(&mut h);
+            }
+        } else {
+            trimmed.to_lowercase().hash(&mut h);
+        }
         self.resources.min_mb.hash(&mut h);
         ((self.resources.min_cpu * 100.0) as u32).hash(&mut h);
         ((self.resources.min_gpu * 100.0) as u32).hash(&mut h);
         self.resources.min_vram_mb.hash(&mut h);
-        let mut cats: Vec<u8> = self.cat_enabled.iter().map(|c| *c as u8).collect();
-        cats.sort_unstable();
-        cats.hash(&mut h);
-        let mut ex: Vec<u32> = self.expanded.iter().copied().collect();
-        ex.sort_unstable();
-        ex.hash(&mut h);
-        let mut cc: Vec<u8> = self.collapsed_cats.iter().map(|c| *c as u8).collect();
-        cc.sort_unstable();
-        cc.hash(&mut h);
+        let mut cat_bits = 0u8;
+        for c in self.cat_enabled {
+            cat_bits |= 1u8 << (*c as u8);
+        }
+        cat_bits.hash(&mut h);
+        if !self.expanded.is_empty() {
+            let mut ex: Vec<u32> = self.expanded.iter().copied().collect();
+            ex.sort_unstable();
+            ex.hash(&mut h);
+        } else {
+            0usize.hash(&mut h);
+        }
+        let mut cc_bits = 0u8;
+        for c in self.collapsed_cats {
+            cc_bits |= 1u8 << (*c as u8);
+        }
+        cc_bits.hash(&mut h);
         self.group_apps.hash(&mut h);
         self.show_kernel_rows.hash(&mut h);
         (metric as u8).hash(&mut h);
         (locale as u8).hash(&mut h);
-        let mut ca: Vec<&String> = self.expanded_apps.iter().collect();
-        ca.sort_unstable();
-        ca.hash(&mut h);
+        if !self.expanded_apps.is_empty() {
+            let mut ca: Vec<&str> = self.expanded_apps.iter().map(String::as_str).collect();
+            ca.sort_unstable();
+            ca.hash(&mut h);
+        } else {
+            0usize.hash(&mut h);
+        }
         h.finish()
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SubtreeTotals {
+    mem: u64,
+    count: usize,
+    cpu: f32,
 }
 
 /// Complete, self-consistent process table and accounting state for one snapshot.
@@ -143,9 +171,7 @@ pub(super) struct ProcessTable {
     by_pid: HashMap<u32, usize>,
     children: HashMap<u32, Vec<u32>>,
     cats: HashMap<u32, Category>,
-    subtree: HashMap<u32, u64>,
-    subtree_count: HashMap<u32, usize>,
-    subtree_cpu: HashMap<u32, f32>,
+    subtrees: HashMap<u32, SubtreeTotals>,
     mem: MemStatus,
     kernel: KernelMem,
     ncpu: usize,
@@ -169,9 +195,7 @@ impl ProcessTable {
             by_pid: HashMap::new(),
             children: HashMap::new(),
             cats: HashMap::new(),
-            subtree: HashMap::new(),
-            subtree_count: HashMap::new(),
-            subtree_cpu: HashMap::new(),
+            subtrees: HashMap::new(),
             mem: MemStatus::default(),
             kernel: KernelMem::default(),
             ncpu: ncpu.max(1),
@@ -281,10 +305,8 @@ impl ProcessTable {
             pressure.game_open,
         );
         let cpu_split = accounting::calculate_cpu_split(&self.procs, self.last_sys_cpu);
-        let cat_totals = accounting::calculate_cat_totals(&self.procs, &self.cats, self.metric);
-        let private_cat_totals =
-            accounting::calculate_cat_totals(&self.procs, &self.cats, MemMetric::Private);
-        let metric_total = self.procs.iter().map(|p| self.mem_of(p)).sum();
+        let (cat_totals, private_cat_totals, metric_total) =
+            accounting::calculate_cat_totals_pair(&self.procs, &self.cats, self.metric);
         let linux_memory_summary =
             accounting::calculate_linux_memory_summary(&self.procs, self.locale);
         self.derived = UiDerived {
@@ -341,20 +363,20 @@ impl ProcessTable {
     }
 
     pub(super) fn subtree_mem(&self, pid: u32) -> u64 {
-        self.subtree
+        self.subtrees
             .get(&pid)
-            .copied()
+            .map(|s| s.mem)
             .unwrap_or_else(|| self.proc(pid).map(|p| self.mem_of(p)).unwrap_or(0))
     }
 
     pub(super) fn subtree_count(&self, pid: u32) -> usize {
-        self.subtree_count.get(&pid).copied().unwrap_or(1)
+        self.subtrees.get(&pid).map(|s| s.count).unwrap_or(1)
     }
 
     pub(super) fn subtree_cpu(&self, pid: u32) -> f32 {
-        self.subtree_cpu
+        self.subtrees
             .get(&pid)
-            .copied()
+            .map(|s| s.cpu)
             .unwrap_or_else(|| self.proc(pid).map(|p| p.cpu_pct).unwrap_or(0.0))
     }
 
@@ -495,12 +517,11 @@ impl ProcessTable {
     // ---------- internals ----------
 
     fn rebuild_indexes(&mut self, overrides: &BTreeMap<String, Category>) {
-        self.by_pid = self
-            .procs
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.pid, i))
-            .collect();
+        self.by_pid.clear();
+        self.by_pid.reserve(self.procs.len());
+        for (i, p) in self.procs.iter().enumerate() {
+            self.by_pid.insert(p.pid, i);
+        }
         self.children.clear();
         for p in &self.procs {
             if p.ppid != 0 {
@@ -514,53 +535,24 @@ impl ProcessTable {
     }
 
     fn rebuild_subtrees(&mut self) {
-        self.subtree.clear();
-        self.subtree_count.clear();
-        self.subtree_cpu.clear();
-        let pids: Vec<u32> = self.procs.iter().map(|p| p.pid).collect();
-        for pid in pids {
-            self.subtree_total(pid, 0);
+        self.subtrees.clear();
+        self.subtrees.reserve(self.procs.len());
+        let procs = &self.procs;
+        let by_pid = &self.by_pid;
+        let children = &self.children;
+        let metric = self.metric;
+        for p in procs {
+            compute_subtree(p.pid, procs, by_pid, children, metric, &mut self.subtrees, 0);
         }
-    }
-
-    fn subtree_total(&mut self, pid: u32, depth: usize) -> (u64, usize, f32) {
-        if let (Some(&t), Some(&c), Some(&u)) = (
-            self.subtree.get(&pid),
-            self.subtree_count.get(&pid),
-            self.subtree_cpu.get(&pid),
-        ) {
-            return (t, c, u);
-        }
-        let (own, own_cpu) = self
-            .by_pid
-            .get(&pid)
-            .map(|&i| {
-                (
-                    metric_of(self.metric, &self.procs[i]),
-                    self.procs[i].cpu_pct,
-                )
-            })
-            .unwrap_or((0, 0.0));
-        let mut total = own;
-        let mut count = 1usize;
-        let mut cpu = own_cpu;
-        if depth < 128 {
-            let kids = self.children.get(&pid).cloned().unwrap_or_default();
-            for k in kids {
-                let (t, c, u) = self.subtree_total(k, depth + 1);
-                total += t;
-                count += c;
-                cpu += u;
-            }
-        }
-        self.subtree.insert(pid, total);
-        self.subtree_count.insert(pid, count);
-        self.subtree_cpu.insert(pid, cpu);
-        (total, count, cpu)
     }
 
     fn matching_pids(&self, view: &TableView<'_>, search_lower: &str) -> Vec<u32> {
         let grouped = view.groups_apps_in_view();
+        let search_pid = if search_lower.is_empty() {
+            None
+        } else {
+            search_lower.parse::<u32>().ok()
+        };
         self.procs
             .iter()
             .filter(|p| {
@@ -572,6 +564,7 @@ impl ProcessTable {
                     &view.resources,
                     grouped,
                     search_lower,
+                    search_pid,
                 )
             })
             .map(|p| p.pid)
@@ -583,45 +576,266 @@ impl ProcessTable {
     }
 
     fn sort_pids(&self, pids: &mut [u32], tree: bool, sort: SortKey, desc: bool, now_ft: i64) {
-        pids.sort_by(|a, b| {
-            let (pa, pb) = match (self.proc(*a), self.proc(*b)) {
-                (Some(x), Some(y)) => (x, y),
-                _ => return std::cmp::Ordering::Equal,
-            };
-            let fa = self.proc_sort_fields(pa, tree, now_ft);
-            let fb = self.proc_sort_fields(pb, tree, now_ft);
-            cmp_sort_fields(sort, desc, &fa, &fb).then(pa.pid.cmp(&pb.pid))
-        });
-    }
-
-    fn proc_sort_fields<'a>(&'a self, p: &'a ProcInfo, tree: bool, now_ft: i64) -> SortFields<'a> {
-        SortFields {
-            name_lower: &p.name_lower,
-            name_tiebreak_pid: Some(p.pid),
-            ram: if tree {
-                self.subtree.get(&p.pid).copied().unwrap_or(0)
-            } else {
-                self.mem_of(p)
-            },
-            cat: self.cat(p.pid),
-            pid_key: p.pid,
-            cpu: if tree {
-                self.subtree_cpu.get(&p.pid).copied().unwrap_or(p.cpu_pct)
-            } else {
-                p.cpu_pct + p.cpu_children_pct
-            },
-            gpu: p.gpu_load.unwrap_or(-1.0),
-            vram: p.gpu_vram.unwrap_or(0),
-            state: (p.focused, p.has_window, p.kernel_state == Some('Z')),
-            disk: p.disk_bps,
-            create_time: p.create_time,
-            parent_name: self
-                .proc(p.ppid)
-                .map(|parent| parent.name_lower.as_str())
-                .unwrap_or(""),
-            parent_uses_ram_tie: true,
-            steal_rank: self.steal_rank(p, now_ft),
-            steal_cpu: p.cpu_pct,
+        if pids.len() < 2 {
+            return;
+        }
+        let order_dir = |ord: std::cmp::Ordering| if desc { ord.reverse() } else { ord };
+        // Small slices (e.g., per-node children in Tree view): sort in-place without heap allocation.
+        if pids.len() <= 8 {
+            match sort {
+                SortKey::Ram => {
+                    pids.sort_unstable_by(|&a, &b| {
+                        let ra = if tree {
+                            self.subtrees.get(&a).map(|s| s.mem).unwrap_or(0)
+                        } else {
+                            self.proc(a).map(|p| self.mem_of(p)).unwrap_or(0)
+                        };
+                        let rb = if tree {
+                            self.subtrees.get(&b).map(|s| s.mem).unwrap_or(0)
+                        } else {
+                            self.proc(b).map(|p| self.mem_of(p)).unwrap_or(0)
+                        };
+                        order_dir(ra.cmp(&rb)).then(a.cmp(&b))
+                    });
+                    return;
+                }
+                SortKey::Cpu => {
+                    pids.sort_by(|&a, &b| {
+                        let ca = if tree {
+                            self.subtrees
+                                .get(&a)
+                                .map(|s| s.cpu)
+                                .unwrap_or_else(|| self.proc(a).map(|p| p.cpu_pct).unwrap_or(0.0))
+                        } else {
+                            self.proc(a)
+                                .map(|p| p.cpu_pct + p.cpu_children_pct)
+                                .unwrap_or(0.0)
+                        };
+                        let cb = if tree {
+                            self.subtrees
+                                .get(&b)
+                                .map(|s| s.cpu)
+                                .unwrap_or_else(|| self.proc(b).map(|p| p.cpu_pct).unwrap_or(0.0))
+                        } else {
+                            self.proc(b)
+                                .map(|p| p.cpu_pct + p.cpu_children_pct)
+                                .unwrap_or(0.0)
+                        };
+                        order_dir(ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal))
+                            .then(a.cmp(&b))
+                    });
+                    return;
+                }
+                SortKey::Pid => {
+                    pids.sort_unstable_by(|a, b| order_dir(a.cmp(b)).then(a.cmp(b)));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        match sort {
+            SortKey::Ram => {
+                let mut keyed: Vec<(u64, u32)> = pids
+                    .iter()
+                    .map(|&pid| {
+                        let ram = if tree {
+                            self.subtrees.get(&pid).map(|s| s.mem).unwrap_or(0)
+                        } else {
+                            self.proc(pid).map(|p| self.mem_of(p)).unwrap_or(0)
+                        };
+                        (ram, pid)
+                    })
+                    .collect();
+                keyed.sort_unstable_by(|a, b| order_dir(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+                for (dst, (_, pid)) in pids.iter_mut().zip(keyed) {
+                    *dst = pid;
+                }
+            }
+            SortKey::Cpu => {
+                let mut keyed: Vec<(f32, u32)> = pids
+                    .iter()
+                    .map(|&pid| {
+                        let cpu = if tree {
+                            self.subtrees
+                                .get(&pid)
+                                .map(|s| s.cpu)
+                                .unwrap_or_else(|| self.proc(pid).map(|p| p.cpu_pct).unwrap_or(0.0))
+                        } else {
+                            self.proc(pid)
+                                .map(|p| p.cpu_pct + p.cpu_children_pct)
+                                .unwrap_or(0.0)
+                        };
+                        (cpu, pid)
+                    })
+                    .collect();
+                keyed.sort_by(|a, b| {
+                    order_dir(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                        .then(a.1.cmp(&b.1))
+                });
+                for (dst, (_, pid)) in pids.iter_mut().zip(keyed) {
+                    *dst = pid;
+                }
+            }
+            SortKey::Pid => {
+                pids.sort_unstable_by(|a, b| order_dir(a.cmp(b)).then(a.cmp(b)));
+            }
+            SortKey::Name => {
+                let mut keyed: Vec<(&str, u32)> = pids
+                    .iter()
+                    .map(|&pid| {
+                        let name = self
+                            .proc(pid)
+                            .map(|p| p.name_lower.as_str())
+                            .unwrap_or("");
+                        (name, pid)
+                    })
+                    .collect();
+                keyed.sort_unstable_by(|a, b| {
+                    order_dir(a.0.cmp(b.0).then(a.1.cmp(&b.1))).then(a.1.cmp(&b.1))
+                });
+                for (dst, (_, pid)) in pids.iter_mut().zip(keyed) {
+                    *dst = pid;
+                }
+            }
+            SortKey::Vram => {
+                let mut keyed: Vec<(u64, u32)> = pids
+                    .iter()
+                    .map(|&pid| {
+                        let v = self.proc(pid).and_then(|p| p.gpu_vram).unwrap_or(0);
+                        (v, pid)
+                    })
+                    .collect();
+                keyed.sort_unstable_by(|a, b| order_dir(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+                for (dst, (_, pid)) in pids.iter_mut().zip(keyed) {
+                    *dst = pid;
+                }
+            }
+            SortKey::Gpu => {
+                let mut keyed: Vec<(f32, u32)> = pids
+                    .iter()
+                    .map(|&pid| {
+                        let g = self.proc(pid).and_then(|p| p.gpu_load).unwrap_or(-1.0);
+                        (g, pid)
+                    })
+                    .collect();
+                keyed.sort_by(|a, b| {
+                    order_dir(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                        .then(a.1.cmp(&b.1))
+                });
+                for (dst, (_, pid)) in pids.iter_mut().zip(keyed) {
+                    *dst = pid;
+                }
+            }
+            SortKey::Disk => {
+                let mut keyed: Vec<(f64, u32)> = pids
+                    .iter()
+                    .map(|&pid| {
+                        let d = self.proc(pid).map(|p| p.disk_bps).unwrap_or(0.0);
+                        (d, pid)
+                    })
+                    .collect();
+                keyed.sort_by(|a, b| {
+                    order_dir(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                        .then(a.1.cmp(&b.1))
+                });
+                for (dst, (_, pid)) in pids.iter_mut().zip(keyed) {
+                    *dst = pid;
+                }
+            }
+            SortKey::Age => {
+                let mut keyed: Vec<(i64, u32)> = pids
+                    .iter()
+                    .map(|&pid| {
+                        let ct = self.proc(pid).map(|p| p.create_time).unwrap_or(0);
+                        (ct, pid)
+                    })
+                    .collect();
+                keyed.sort_unstable_by(|a, b| order_dir(b.0.cmp(&a.0)).then(a.1.cmp(&b.1)));
+                for (dst, (_, pid)) in pids.iter_mut().zip(keyed) {
+                    *dst = pid;
+                }
+            }
+            SortKey::State => {
+                let mut keyed: Vec<((bool, bool, bool), u32)> = pids
+                    .iter()
+                    .map(|&pid| {
+                        let st = self
+                            .proc(pid)
+                            .map(|p| (p.focused, p.has_window, p.kernel_state == Some('Z')))
+                            .unwrap_or((false, false, false));
+                        (st, pid)
+                    })
+                    .collect();
+                keyed.sort_unstable_by(|a, b| order_dir(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+                for (dst, (_, pid)) in pids.iter_mut().zip(keyed) {
+                    *dst = pid;
+                }
+            }
+            SortKey::Cat => {
+                let mut keyed: Vec<(Category, u64, u32)> = pids
+                    .iter()
+                    .map(|&pid| {
+                        let ram = if tree {
+                            self.subtrees.get(&pid).map(|s| s.mem).unwrap_or(0)
+                        } else {
+                            self.proc(pid).map(|p| self.mem_of(p)).unwrap_or(0)
+                        };
+                        (self.cat(pid), ram, pid)
+                    })
+                    .collect();
+                keyed.sort_unstable_by(|a, b| {
+                    order_dir(a.0.cmp(&b.0).then(b.1.cmp(&a.1))).then(a.2.cmp(&b.2))
+                });
+                for (dst, (_, _, pid)) in pids.iter_mut().zip(keyed) {
+                    *dst = pid;
+                }
+            }
+            SortKey::Parent => {
+                let mut keyed: Vec<(&str, u64, u32)> = pids
+                    .iter()
+                    .map(|&pid| {
+                        let p = self.proc(pid);
+                        let parent_name = p
+                            .and_then(|x| self.proc(x.ppid))
+                            .map(|parent| parent.name_lower.as_str())
+                            .unwrap_or("");
+                        let ram = if tree {
+                            self.subtrees.get(&pid).map(|s| s.mem).unwrap_or(0)
+                        } else {
+                            p.map(|x| self.mem_of(x)).unwrap_or(0)
+                        };
+                        (parent_name, ram, pid)
+                    })
+                    .collect();
+                keyed.sort_unstable_by(|a, b| {
+                    order_dir(a.0.cmp(b.0).then(b.1.cmp(&a.1))).then(a.2.cmp(&b.2))
+                });
+                for (dst, (_, _, pid)) in pids.iter_mut().zip(keyed) {
+                    *dst = pid;
+                }
+            }
+            SortKey::Steal => {
+                let mut keyed: Vec<(u8, f32, u32)> = pids
+                    .iter()
+                    .map(|&pid| {
+                        let (rank, cpu) = self
+                            .proc(pid)
+                            .map(|p| (self.steal_rank(p, now_ft), p.cpu_pct))
+                            .unwrap_or((0, 0.0));
+                        (rank, cpu, pid)
+                    })
+                    .collect();
+                keyed.sort_by(|a, b| {
+                    order_dir(
+                        a.0.cmp(&b.0)
+                            .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)),
+                    )
+                    .then(a.2.cmp(&b.2))
+                });
+                for (dst, (_, _, pid)) in pids.iter_mut().zip(keyed) {
+                    *dst = pid;
+                }
+            }
         }
     }
 
@@ -631,7 +845,7 @@ impl ProcessTable {
             name_tiebreak_pid: None,
             ram: g.ram,
             cat: g.cat,
-            pid_key: g.pids.iter().min().copied().unwrap_or(0),
+            pid_key: g.min_pid,
             cpu: g.cpu,
             gpu: if g.gpu_known { g.gpu } else { -1.0 },
             vram: g.vram,
@@ -754,47 +968,103 @@ impl ProcessTable {
                 let filtering = !search.is_empty()
                     || view.cat_enabled.len() != Category::ALL.len()
                     || view.resources.is_active();
-                let hitset: HashSet<u32> = hits.iter().copied().collect();
-                let mut visible: HashSet<u32> = hitset.clone();
-                let mut auto_expand: HashSet<u32> = HashSet::new();
-                for &h in &hits {
-                    for a in self.ancestry(h) {
-                        visible.insert(a);
-                        auto_expand.insert(a);
+                let mut rows = Vec::with_capacity(hits.len());
+                if !filtering {
+                    let mut roots: Vec<u32> = self
+                        .procs
+                        .iter()
+                        .filter(|p| p.ppid == 0 || !self.by_pid.contains_key(&p.ppid))
+                        .map(|p| p.pid)
+                        .collect();
+                    self.sort_pids(&mut roots, true, view.sort, view.sort_desc, now_ft);
+                    let mut stack: Vec<(u32, u8)> =
+                        roots.into_iter().rev().map(|p| (p, 0u8)).collect();
+                    let mut kids_buf: Vec<u32> = Vec::new();
+                    while let Some((pid, depth)) = stack.pop() {
+                        let has_children = self
+                            .children
+                            .get(&pid)
+                            .is_some_and(|k| !k.is_empty());
+                        let expanded = has_children && view.expanded.contains(&pid);
+                        rows.push(Row::Proc {
+                            pid,
+                            depth,
+                            has_children,
+                            expanded,
+                            dim: false,
+                        });
+                        if expanded && depth < 60 {
+                            if let Some(k) = self.children.get(&pid) {
+                                kids_buf.clear();
+                                kids_buf.extend_from_slice(k);
+                                self.sort_pids(
+                                    &mut kids_buf,
+                                    true,
+                                    view.sort,
+                                    view.sort_desc,
+                                    now_ft,
+                                );
+                                for &child in kids_buf.iter().rev() {
+                                    stack.push((child, depth + 1));
+                                }
+                            }
+                        }
                     }
-                }
-                let mut roots: Vec<u32> = visible
-                    .iter()
-                    .copied()
-                    .filter(|pid| {
-                        let pp = self.proc(*pid).map(|p| p.ppid).unwrap_or(0);
-                        pp == 0 || !visible.contains(&pp)
-                    })
-                    .collect();
-                self.sort_pids(&mut roots, true, view.sort, view.sort_desc, now_ft);
-                let mut rows = Vec::new();
-                let mut stack: Vec<(u32, u8)> = roots.into_iter().rev().map(|p| (p, 0u8)).collect();
-                while let Some((pid, depth)) = stack.pop() {
-                    let mut kids: Vec<u32> = self
-                        .children
-                        .get(&pid)
-                        .map(|k| k.iter().copied().filter(|c| visible.contains(c)).collect())
-                        .unwrap_or_default();
-                    let has_children = !kids.is_empty();
-                    let expanded = has_children
-                        && (view.expanded.contains(&pid)
-                            || (filtering && auto_expand.contains(&pid)));
-                    rows.push(Row::Proc {
-                        pid,
-                        depth,
-                        has_children,
-                        expanded,
-                        dim: filtering && !hitset.contains(&pid),
-                    });
-                    if expanded && depth < 60 {
-                        self.sort_pids(&mut kids, true, view.sort, view.sort_desc, now_ft);
-                        for k in kids.into_iter().rev() {
-                            stack.push((k, depth + 1));
+                } else {
+                    let hitset: HashSet<u32> = hits.iter().copied().collect();
+                    let mut visible: HashSet<u32> = hitset.clone();
+                    let mut auto_expand: HashSet<u32> = HashSet::new();
+                    for &h in &hits {
+                        let mut cur = self.proc(h).map(|p| p.ppid).unwrap_or(0);
+                        let mut guard = 0;
+                        while cur != 0 && guard < 64 {
+                            guard += 1;
+                            let newly_added = visible.insert(cur);
+                            auto_expand.insert(cur);
+                            if !newly_added {
+                                break;
+                            }
+                            cur = self.proc(cur).map(|p| p.ppid).unwrap_or(0);
+                        }
+                    }
+                    let mut roots: Vec<u32> = visible
+                        .iter()
+                        .copied()
+                        .filter(|pid| {
+                            let pp = self.proc(*pid).map(|p| p.ppid).unwrap_or(0);
+                            pp == 0 || !visible.contains(&pp)
+                        })
+                        .collect();
+                    self.sort_pids(&mut roots, true, view.sort, view.sort_desc, now_ft);
+                    let mut stack: Vec<(u32, u8)> =
+                        roots.into_iter().rev().map(|p| (p, 0u8)).collect();
+                    let mut kids_buf: Vec<u32> = Vec::new();
+                    while let Some((pid, depth)) = stack.pop() {
+                        kids_buf.clear();
+                        if let Some(k) = self.children.get(&pid) {
+                            kids_buf.extend(k.iter().copied().filter(|c| visible.contains(c)));
+                        }
+                        let has_children = !kids_buf.is_empty();
+                        let expanded = has_children
+                            && (view.expanded.contains(&pid) || auto_expand.contains(&pid));
+                        rows.push(Row::Proc {
+                            pid,
+                            depth,
+                            has_children,
+                            expanded,
+                            dim: !hitset.contains(&pid),
+                        });
+                        if expanded && depth < 60 {
+                            self.sort_pids(
+                                &mut kids_buf,
+                                true,
+                                view.sort,
+                                view.sort_desc,
+                                now_ft,
+                            );
+                            for &k in kids_buf.iter().rev() {
+                                stack.push((k, depth + 1));
+                            }
                         }
                     }
                 }
@@ -825,7 +1095,7 @@ impl ProcessTable {
         };
         let ram_of = |r: &Row| match *r {
             Row::Proc { pid, depth: 0, .. } => Some(
-                tree.then(|| self.subtree.get(&pid).copied())
+                tree.then(|| self.subtrees.get(&pid).map(|s| s.mem))
                     .flatten()
                     .unwrap_or_else(|| self.proc(pid).map(|p| self.mem_of(p)).unwrap_or(0)),
             ),
@@ -884,24 +1154,39 @@ impl ProcessTable {
         search_lower: &str,
         now_ft: i64,
     ) -> Vec<Row> {
-        let mut by_key: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_key: HashMap<String, Vec<usize>> = HashMap::with_capacity(64);
+        let mut resolved: Vec<(u32, identity::Identity)> = Vec::with_capacity(hits.len());
         for pid in hits {
             let Some(p) = self.proc(pid) else { continue };
-            by_key.entry(identity::of(p).key).or_default().push(pid);
+            let id = identity::of(p);
+            let idx = resolved.len();
+            if let Some(bucket) = by_key.get_mut(&id.key) {
+                bucket.push(idx);
+            } else {
+                by_key.insert(id.key.clone(), vec![idx]);
+            }
+            resolved.push((pid, id));
         }
         let mut groups: Vec<AppGroup> = Vec::with_capacity(by_key.len());
-        for (key, mut pids) in by_key {
+        for (key, member_indices) in by_key {
+            let mut pids: Vec<u32> = member_indices.iter().map(|&idx| resolved[idx].0).collect();
             self.sort_pids(&mut pids, false, view.sort, view.sort_desc, now_ft);
             let Some(p) = pids.first().and_then(|pid| self.proc(*pid)) else {
                 continue;
             };
+            let icon_key = if p.exe_path.is_ascii() {
+                p.exe_path.to_ascii_lowercase()
+            } else {
+                p.exe_path.to_lowercase()
+            };
             let mut g = AppGroup {
                 key,
-                icon_key: p.exe_path.to_lowercase(),
+                icon_key,
                 name: String::new(),
                 name_lower: String::new(),
                 cat: self.cat(pids[0]),
                 pids,
+                min_pid: 0,
                 ram: 0,
                 ram_complete: true,
                 cpu: 0.0,
@@ -917,7 +1202,7 @@ impl ProcessTable {
                 origin: String::new(),
                 steal: None,
             };
-            self.fill_group(&mut g, now_ft);
+            self.fill_group_with_identities(&mut g, now_ft, &member_indices, &resolved);
             if !view.resources.passes(
                 g.ram,
                 g.cpu,
@@ -968,8 +1253,52 @@ impl ProcessTable {
         rows
     }
 
-    fn fill_group(&self, g: &mut AppGroup, now_ft: i64) {
+    fn fill_group_with_identities(
+        &self,
+        g: &mut AppGroup,
+        now_ft: i64,
+        member_indices: &[usize],
+        resolved: &[(u32, identity::Identity)],
+    ) {
+        let mut origin: Option<&str> = None;
+        let mut best_label: Option<&str> = None;
+        let mut best_richness = 0u8;
+        for &idx in member_indices {
+            let id = &resolved[idx].1;
+            let r = identity::richness(id);
+            if best_richness < r {
+                best_richness = r;
+                best_label = Some(id.label.as_str());
+                if let Some(o) = id.origin.as_deref() {
+                    origin = Some(o);
+                }
+            } else if origin.is_none() {
+                if let Some(o) = id.origin.as_deref() {
+                    origin = Some(o);
+                }
+            }
+        }
+        self.fill_group_metrics(g, now_ft, false);
+        if let Some(o) = origin {
+            g.origin.clear();
+            g.origin.push_str(o);
+        }
+        if let Some(label) = best_label {
+            g.name.clear();
+            g.name.push_str(label);
+            g.name_lower.clear();
+            if label.is_ascii() {
+                g.name_lower.push_str(label);
+                g.name_lower.make_ascii_lowercase();
+            } else {
+                g.name_lower.push_str(&label.to_lowercase());
+            }
+        }
+    }
+
+    fn fill_group_metrics(&self, g: &mut AppGroup, now_ft: i64, refresh_identity: bool) {
         let (mut ram, mut cpu, mut disk, mut oldest) = (0u64, 0.0f32, 0.0f64, 0i64);
+        let mut min_pid = u32::MAX;
         let mut ram_complete = true;
         let mut gpu_max = 0.0f32;
         let mut gpu_known = false;
@@ -979,10 +1308,16 @@ impl ProcessTable {
         let mut focused = false;
         let mut leftover = None;
         let mut origin = String::new();
-        let mut best = None::<identity::Identity>;
+        let mut best_label = String::new();
+        let mut best_richness = 0u8;
         let mut steal = None::<StealKind>;
         for &pid in &g.pids {
-            let Some(p) = self.proc(pid) else { continue };
+            let Some(p) = self.proc(pid) else {
+                continue;
+            };
+            if pid < min_pid {
+                min_pid = pid;
+            }
             ram += self.mem_of(p);
             ram_complete &= metric_available(self.metric, p);
             cpu += p.cpu_pct;
@@ -1002,15 +1337,19 @@ impl ProcessTable {
             if oldest == 0 || p.create_time < oldest {
                 oldest = p.create_time;
             }
-            let id = identity::of(p);
-            if best.as_ref().map(identity::richness).unwrap_or(0) < identity::richness(&id) {
-                if let Some(o) = &id.origin {
-                    origin = o.clone();
-                }
-                best = Some(id);
-            } else if origin.is_empty() {
-                if let Some(o) = &id.origin {
-                    origin = o.clone();
+            if refresh_identity {
+                let id = identity::of(p);
+                let r = identity::richness(&id);
+                if best_richness < r {
+                    best_richness = r;
+                    best_label = id.label;
+                    if let Some(o) = id.origin {
+                        origin = o;
+                    }
+                } else if origin.is_empty() {
+                    if let Some(o) = id.origin {
+                        origin = o;
+                    }
                 }
             }
             if leftover.is_none() {
@@ -1028,6 +1367,7 @@ impl ProcessTable {
                 }
             }
         }
+        g.min_pid = if min_pid == u32::MAX { 0 } else { min_pid };
         g.ram = ram;
         g.ram_complete = ram_complete;
         g.cpu = cpu;
@@ -1040,13 +1380,21 @@ impl ProcessTable {
         g.has_window = has_window;
         g.focused = focused;
         g.leftover = leftover;
-        if !origin.is_empty() {
-            g.origin = origin;
-        }
         g.steal = steal;
-        if let Some(id) = best {
-            g.name = id.label;
-            g.name_lower = g.name.to_lowercase();
+        if refresh_identity {
+            if !origin.is_empty() {
+                g.origin = origin;
+            }
+            if best_richness > 0 {
+                g.name_lower.clear();
+                if best_label.is_ascii() {
+                    g.name_lower.push_str(&best_label);
+                    g.name_lower.make_ascii_lowercase();
+                } else {
+                    g.name_lower.push_str(&best_label.to_lowercase());
+                }
+                g.name = best_label;
+            }
         }
     }
 
@@ -1064,8 +1412,12 @@ impl ProcessTable {
         let mut dropped_pids = Vec::new();
         let mut gs = std::mem::take(&mut self.groups);
         for g in gs.iter_mut() {
+            let before = g.pids.len();
             g.pids.retain(|pid| keep.contains(pid));
-            self.fill_group(g, now_ft);
+            // Only re-resolve group identity if membership changed or name is empty;
+            // under steady hover, PIDs and identity stay identical while live numbers refresh.
+            let need_identity = g.pids.len() != before || g.name.is_empty();
+            self.fill_group_metrics(g, now_ft, need_identity);
             if !g.pids.is_empty()
                 && !resources.passes(
                     g.ram,
@@ -1082,6 +1434,41 @@ impl ProcessTable {
             keep.remove(&pid);
         }
     }
+}
+
+fn compute_subtree(
+    pid: u32,
+    procs: &[ProcInfo],
+    by_pid: &HashMap<u32, usize>,
+    children: &HashMap<u32, Vec<u32>>,
+    metric: MemMetric,
+    out: &mut HashMap<u32, SubtreeTotals>,
+    depth: usize,
+) -> SubtreeTotals {
+    if let Some(&cached) = out.get(&pid) {
+        return cached;
+    }
+    let (own, own_cpu) = by_pid
+        .get(&pid)
+        .map(|&i| (metric_of(metric, &procs[i]), procs[i].cpu_pct))
+        .unwrap_or((0, 0.0));
+    let mut totals = SubtreeTotals {
+        mem: own,
+        count: 1,
+        cpu: own_cpu,
+    };
+    if depth < 128 {
+        if let Some(kids) = children.get(&pid) {
+            for &k in kids {
+                let child = compute_subtree(k, procs, by_pid, children, metric, out, depth + 1);
+                totals.mem += child.mem;
+                totals.count += child.count;
+                totals.cpu += child.cpu;
+            }
+        }
+    }
+    out.insert(pid, totals);
+    totals
 }
 
 fn insert_by_value(

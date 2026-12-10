@@ -5,11 +5,15 @@
 //! queimada no refresh. Aqui não se abre `/proc/*/task`, não se segura FD, e o que
 //! não muda (exe, cmdline, environ) é lido uma vez por (pid, starttime).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{launcher_from_env_lines, KillOutcome, MemStatus, ProcInfo};
@@ -91,6 +95,39 @@ struct CachedRead<T> {
 type ProcessKey = (u32, u64);
 
 #[cfg(target_os = "linux")]
+fn read_file_into(path: &Path, buf: &mut String) -> bool {
+    buf.clear();
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    file.read_to_string(buf).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn read_file_into_with_uid(path: &Path, buf: &mut String) -> Option<Option<u32>> {
+    buf.clear();
+    let mut file = std::fs::File::open(path).ok()?;
+    let uid = file.metadata().ok().map(|m| m.uid());
+    file.read_to_string(buf).ok()?;
+    Some(uid)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+#[cfg(target_os = "linux")]
 fn refresh_cached_reads<T>(
     cache: &mut HashMap<ProcessKey, CachedRead<T>>,
     candidates: &[(ProcessKey, u64)],
@@ -100,27 +137,32 @@ fn refresh_cached_reads<T>(
     own: u32,
     mut read: impl FnMut(u32) -> Option<T>,
 ) {
-    let mut due: Vec<_> = candidates
-        .iter()
-        .copied()
-        .filter(|(key, _)| {
-            cache
-                .get(key)
-                .is_none_or(|c| now.duration_since(c.at) >= interval)
-        })
-        .collect();
+    if limit == 0 {
+        return;
+    }
+    let mut due: Vec<(Option<Instant>, ProcessKey, u64)> = Vec::new();
+    for &(key, rss) in candidates {
+        let prev_at = match cache.get(&key) {
+            Some(c) if now.duration_since(c.at) < interval => continue,
+            Some(c) => Some(c.at),
+            None => None,
+        };
+        due.push((prev_at, key, rss));
+    }
     // Unattempted entries first, then the oldest attempt. RSS and our own PID
     // only break ties: a fast-expiring large process must not starve the rest.
-    due.sort_by(|(a, ra), (b, rb)| {
-        cache
-            .get(a)
-            .map(|c| c.at)
-            .cmp(&cache.get(b).map(|c| c.at))
-            .then((b.0 == own).cmp(&(a.0 == own)))
-            .then(rb.cmp(ra))
-            .then(a.cmp(b))
-    });
-    for (key, _) in due.into_iter().take(limit) {
+    let cmp = |a: &(Option<Instant>, ProcessKey, u64), b: &(Option<Instant>, ProcessKey, u64)| {
+        a.0.cmp(&b.0)
+            .then((b.1 .0 == own).cmp(&(a.1 .0 == own)))
+            .then(b.2.cmp(&a.2))
+            .then(a.1.cmp(&b.1))
+    };
+    if due.len() > limit {
+        due.select_nth_unstable_by(limit, cmp);
+        due.truncate(limit);
+    }
+    due.sort_unstable_by(cmp);
+    for (_, key, _) in due {
         // Denied/disappeared processes get the same cooldown as successful reads.
         // A failed refresh clears the old value instead of reporting stale data.
         cache.insert(
@@ -254,39 +296,58 @@ impl Sampler {
         let Ok(dir) = std::fs::read_dir(&self.procfs.proc_root) else {
             return Vec::new();
         };
-        let mut parsed = Vec::new();
+        let mut parsed = Vec::with_capacity(self.statics.len().max(64));
+        let mut path_buf = self.procfs.proc_root.clone();
+        let mut read_buf = String::with_capacity(1024);
         for entry in dir.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            let fname = entry.file_name();
+            let Some(pid) = parse_ascii_u32(fname.as_bytes()) else {
                 continue;
             };
-            let path = entry.path();
-            let Ok(stat_text) = std::fs::read_to_string(path.join("stat")) else {
+            path_buf.push(&fname);
+            path_buf.push("stat");
+            let Some(uid) = read_file_into_with_uid(&path_buf, &mut read_buf) else {
+                path_buf.pop();
+                path_buf.pop();
                 continue;
             };
-            let Some(stat) = parse_stat(&stat_text) else {
+            let Some(stat) = parse_stat(&read_buf) else {
+                path_buf.pop();
+                path_buf.pop();
                 continue;
             };
             if stat.pid != pid {
+                path_buf.pop();
+                path_buf.pop();
                 continue;
             }
             let kthread = stat.vsize == 0 && stat.rss_pages == 0 && stat.state != Some('Z');
-            let uid = entry.metadata().ok().map(|m| m.uid());
             let (virt, rss, shared) = if kthread {
                 (0, 0, 0)
             } else {
-                match std::fs::read_to_string(path.join("statm"))
-                    .ok()
-                    .and_then(|t| parse_statm(&t, self.page_size))
-                {
+                path_buf.set_file_name("statm");
+                let parsed_m = if read_file_into(&path_buf, &mut read_buf) {
+                    parse_statm(&read_buf, self.page_size)
+                } else {
+                    None
+                };
+                match parsed_m {
                     Some(m) => m,
                     None => (stat.vsize, stat.rss_pages.saturating_mul(self.page_size), 0),
                 }
             };
             let io_bytes = if !kthread && (own_uid == 0 || uid == Some(own_uid)) {
-                read_io_bytes_in(&self.procfs, pid).unwrap_or(0)
+                path_buf.set_file_name("io");
+                if read_file_into(&path_buf, &mut read_buf) {
+                    parse_io_bytes(&read_buf)
+                } else {
+                    0
+                }
             } else {
                 0
             };
+            path_buf.pop();
+            path_buf.pop();
             parsed.push(RawProc {
                 pid,
                 stat,
@@ -312,9 +373,11 @@ impl Sampler {
             SMAPS_PER_SAMPLE,
             own,
             |pid| {
-                std::fs::read_to_string(procfs.pid_path(pid, "smaps_rollup"))
-                    .ok()
-                    .and_then(|t| parse_smaps_rollup(&t))
+                if read_file_into(&procfs.pid_path(pid, "smaps_rollup"), &mut read_buf) {
+                    parse_smaps_rollup(&read_buf)
+                } else {
+                    None
+                }
             },
         );
         refresh_cached_reads(
@@ -327,11 +390,11 @@ impl Sampler {
             |pid| count_fds_in(procfs, pid),
         );
 
-        let mut seen = HashMap::new();
+        let mut seen: HashSet<ProcessKey> = HashSet::with_capacity(parsed.len());
         let mut out = Vec::with_capacity(parsed.len());
         for p in parsed {
             let key = (p.pid, p.stat.starttime);
-            seen.insert(key, ());
+            seen.insert(key);
             let st = self.statics.entry(key).or_insert_with(|| {
                 if p.kthread {
                     return StaticInfo {
@@ -437,7 +500,12 @@ impl Sampler {
             let name = if p.stat.name.is_empty() {
                 format!("[pid {}]", p.pid)
             } else {
-                p.stat.name.clone()
+                p.stat.name
+            };
+            let name_lower = if name.is_ascii() {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_lowercase()
             };
             let unix = self
                 .boot_time
@@ -447,7 +515,7 @@ impl Sampler {
                 pid: p.pid,
                 ppid: 0,
                 raw_ppid: p.stat.ppid,
-                name_lower: name.to_lowercase(),
+                name_lower,
                 name,
                 exe_path: st.exe_path.clone(),
                 cmdline: st.cmdline.clone(),
@@ -478,12 +546,15 @@ impl Sampler {
                 launcher: st.launcher.clone(),
             });
         }
-        self.statics.retain(|k, _| seen.contains_key(k));
-        self.live.retain(|k, _| seen.contains_key(k));
-        self.smaps.retain(|k, _| seen.contains_key(k));
-        self.fds.retain(|k, _| seen.contains_key(k));
+        self.statics.retain(|k, _| seen.contains(k));
+        self.live.retain(|k, _| seen.contains(k));
+        self.smaps.retain(|k, _| seen.contains(k));
+        self.fds.retain(|k, _| seen.contains(k));
 
-        let by_pid: HashMap<u32, i64> = out.iter().map(|p| (p.pid, p.create_time)).collect();
+        let mut by_pid: HashMap<u32, i64> = HashMap::with_capacity(out.len());
+        for p in &out {
+            by_pid.insert(p.pid, p.create_time);
+        }
         for p in out.iter_mut() {
             if p.raw_ppid != 0 && p.raw_ppid != p.pid {
                 if let Some(&pct) = by_pid.get(&p.raw_ppid) {
@@ -634,19 +705,37 @@ pub fn mem_status() -> MemStatus {
 #[cfg(target_os = "linux")]
 fn mem_status_in(procfs: &ProcFs) -> MemStatus {
     let text = std::fs::read_to_string(procfs.proc_root.join("meminfo")).unwrap_or_default();
-    let total = kb_field(&text, "MemTotal:").unwrap_or(0);
-    let avail = kb_field(&text, "MemAvailable:").unwrap_or(0);
-    let free = kb_field(&text, "MemFree:").unwrap_or(0);
-    let cached = kb_field(&text, "Cached:").unwrap_or(0);
-    let buffers = kb_field(&text, "Buffers:").unwrap_or(0);
-    let reclaimable = kb_field(&text, "SReclaimable:").unwrap_or(0);
-    let shmem = kb_field(&text, "Shmem:").unwrap_or(0);
-    let swap_total = kb_field(&text, "SwapTotal:").unwrap_or(0);
-    let swap_free = kb_field(&text, "SwapFree:").unwrap_or(0);
-    let linux_commit = match (
-        kb_field(&text, "Committed_AS:"),
-        kb_field(&text, "CommitLimit:"),
-    ) {
+    let mut total = 0u64;
+    let mut avail = 0u64;
+    let mut free = 0u64;
+    let mut cached = 0u64;
+    let mut buffers = 0u64;
+    let mut reclaimable = 0u64;
+    let mut shmem = 0u64;
+    let mut swap_total = 0u64;
+    let mut swap_free = 0u64;
+    let mut committed_as = None;
+    let mut commit_limit = None;
+    for line in text.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        match key {
+            "MemTotal" => total = parse_kb_rest(rest).unwrap_or(0),
+            "MemAvailable" => avail = parse_kb_rest(rest).unwrap_or(0),
+            "MemFree" => free = parse_kb_rest(rest).unwrap_or(0),
+            "Cached" => cached = parse_kb_rest(rest).unwrap_or(0),
+            "Buffers" => buffers = parse_kb_rest(rest).unwrap_or(0),
+            "SReclaimable" => reclaimable = parse_kb_rest(rest).unwrap_or(0),
+            "Shmem" => shmem = parse_kb_rest(rest).unwrap_or(0),
+            "SwapTotal" => swap_total = parse_kb_rest(rest).unwrap_or(0),
+            "SwapFree" => swap_free = parse_kb_rest(rest).unwrap_or(0),
+            "Committed_AS" => committed_as = parse_kb_rest(rest),
+            "CommitLimit" => commit_limit = parse_kb_rest(rest),
+            _ => {}
+        }
+    }
+    let linux_commit = match (committed_as, commit_limit) {
         (Some(a), Some(b)) => Some((a, b)),
         _ => None,
     };
@@ -832,43 +921,69 @@ struct Stat {
 }
 
 #[cfg(target_os = "linux")]
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in bytes {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u64::from(d))?;
+    }
+    Some(val)
+}
+
+#[cfg(target_os = "linux")]
 fn parse_stat(text: &str) -> Option<Stat> {
     let start = text.find('(')?;
     let end = text.rfind(')')?;
     if end <= start {
         return None;
     }
-    let pid = text[..start].trim().parse().ok()?;
+    let pid = parse_ascii_u32(text[..start].trim().as_bytes())?;
     let name = text[start + 1..end].to_string();
-    let rest: Vec<&str> = text[end + 1..].split_whitespace().collect();
-    // After comm: state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt
-    // utime stime cutime cstime priority nice num_threads itrealvalue starttime vsize rss
-    if rest.len() < 22 {
-        return None;
-    }
+    // After comm: state(0) ppid(1) pgrp(2) session(3) tty(4) tpgid(5) flags(6) minflt(7)
+    // cminflt(8) majflt(9) cmajflt(10) utime(11) stime(12) cutime(13) cstime(14) priority(15)
+    // nice(16) num_threads(17) itrealvalue(18) starttime(19) vsize(20) rss(21)
+    let mut it = text[end + 1..].split_ascii_whitespace();
+    let state = it.next()?.chars().next();
+    let ppid = parse_ascii_u32(it.next()?.as_bytes())?;
+    let session = parse_ascii_u32(it.nth(1)?.as_bytes())?;
+    let utime = parse_ascii_u64(it.nth(7)?)?;
+    let stime = parse_ascii_u64(it.next()?)?;
+    let cutime = parse_ascii_u64(it.next()?)?;
+    let cstime = parse_ascii_u64(it.next()?)?;
+    let num_threads = parse_ascii_u32(it.nth(2)?.as_bytes())?;
+    let starttime = parse_ascii_u64(it.nth(1)?)?;
+    let vsize = parse_ascii_u64(it.next()?)?;
+    let rss_pages = parse_ascii_u64(it.next()?)?;
     Some(Stat {
         pid,
         name,
-        state: rest[0].chars().next(),
-        ppid: rest[1].parse().ok()?,
-        session: rest[3].parse().ok()?,
-        utime: rest[11].parse().ok()?,
-        stime: rest[12].parse().ok()?,
-        cutime: rest[13].parse().ok()?,
-        cstime: rest[14].parse().ok()?,
-        num_threads: rest[17].parse().ok()?,
-        starttime: rest[19].parse().ok()?,
-        vsize: rest[20].parse().ok()?,
-        rss_pages: rest[21].parse().ok()?,
+        state,
+        ppid,
+        session,
+        utime,
+        stime,
+        cutime,
+        cstime,
+        num_threads,
+        starttime,
+        vsize,
+        rss_pages,
     })
 }
 
 #[cfg(target_os = "linux")]
 fn parse_statm(text: &str, page_size: u64) -> Option<(u64, u64, u64)> {
-    let mut it = text.split_whitespace();
-    let size: u64 = it.next()?.parse().ok()?;
-    let resident: u64 = it.next()?.parse().ok()?;
-    let shared: u64 = it.next()?.parse().ok()?;
+    let mut it = text.split_ascii_whitespace();
+    let size = parse_ascii_u64(it.next()?)?;
+    let resident = parse_ascii_u64(it.next()?)?;
+    let shared = parse_ascii_u64(it.next()?)?;
     Some((
         size.saturating_mul(page_size),
         resident.saturating_mul(page_size),
@@ -961,8 +1076,7 @@ pub(crate) fn parse_unit(cgroup: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_io_bytes_in(procfs: &ProcFs, pid: u32) -> Option<u64> {
-    let text = std::fs::read_to_string(procfs.pid_path(pid, "io")).ok()?;
+fn parse_io_bytes(text: &str) -> u64 {
     let mut read: Option<u64> = None;
     let mut write: Option<u64> = None;
     for line in text.lines() {
@@ -972,7 +1086,7 @@ fn read_io_bytes_in(procfs: &ProcFs, pid: u32) -> Option<u64> {
             write = v.trim().parse().ok();
         }
     }
-    Some(read.unwrap_or(0).saturating_add(write.unwrap_or(0)))
+    read.unwrap_or(0).saturating_add(write.unwrap_or(0))
 }
 
 #[cfg(target_os = "linux")]
@@ -1021,17 +1135,27 @@ fn smooth(prev: f32, raw: f32, dt: f64) -> f32 {
 }
 
 #[cfg(target_os = "linux")]
-fn kb_field(text: &str, key: &str) -> Option<u64> {
-    let mut fields = text
-        .lines()
-        .find(|line| line.split_whitespace().next() == Some(key))?
-        .split_whitespace();
-    fields.next()?;
-    let value = fields.next()?.parse::<u64>().ok()?;
+fn parse_kb_rest(rest: &str) -> Option<u64> {
+    let mut fields = rest.split_ascii_whitespace();
+    let value = parse_ascii_u64(fields.next()?)?;
     if fields.next()? != "kB" {
         return None;
     }
     value.checked_mul(1024)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn kb_field(text: &str, key: &str) -> Option<u64> {
+    let key = key.trim_end_matches(':');
+    for line in text.lines() {
+        let Some((k, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if k.trim() == key {
+            return parse_kb_rest(rest);
+        }
+    }
+    None
 }
 
 /// Memória que não é de processo, lida do `/proc/meminfo`, do zram e dos tmpfs.
@@ -1044,20 +1168,33 @@ pub fn linux_mem() -> Option<super::LinuxMem> {
 #[cfg(target_os = "linux")]
 fn linux_mem_in(procfs: &ProcFs) -> Option<super::LinuxMem> {
     let text = std::fs::read_to_string(procfs.proc_root.join("meminfo")).ok()?;
-    let f = |k: &str| kb_field(&text, k).unwrap_or(0);
+    let mut shmem = 0u64;
+    let mut swap_total = 0u64;
+    let mut swap_free = 0u64;
+    let mut kernel = 0u64;
+    for line in text.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        match key {
+            "Shmem" => shmem = parse_kb_rest(rest).unwrap_or(0),
+            "SwapTotal" => swap_total = parse_kb_rest(rest).unwrap_or(0),
+            "SwapFree" => swap_free = parse_kb_rest(rest).unwrap_or(0),
+            "SUnreclaim" | "KernelStack" | "PageTables" | "SecPageTables" | "Percpu"
+            | "VmallocUsed" => {
+                kernel = kernel.saturating_add(parse_kb_rest(rest).unwrap_or(0));
+            }
+            _ => {}
+        }
+    }
     let (zram_orig, zram_used) = zram_totals_in(procfs);
     let tmpfs = user_tmpfs_in(procfs);
     Some(super::LinuxMem {
-        shmem: f("Shmem:"),
+        shmem,
         zram_used,
         zram_orig,
-        swap_used: f("SwapTotal:").saturating_sub(f("SwapFree:")),
-        kernel: f("SUnreclaim:")
-            + f("KernelStack:")
-            + f("PageTables:")
-            + f("SecPageTables:")
-            + f("Percpu:")
-            + f("VmallocUsed:"),
+        swap_used: swap_total.saturating_sub(swap_free),
+        kernel,
         tmp_top: tmp_top(&tmpfs),
         tmpfs,
     })
@@ -1236,13 +1373,31 @@ fn du_bytes(path: &std::path::Path) -> u64 {
 #[cfg(target_os = "linux")]
 /// (privado, PSS, swap). Swap ausente (kernel sem swap) vale zero, não invalida a leitura.
 fn parse_smaps_rollup(text: &str) -> Option<(u64, u64, u64)> {
-    let private =
-        kb_field(text, "Private_Clean:")?.checked_add(kb_field(text, "Private_Dirty:")?)?;
-    Some((
-        private,
-        kb_field(text, "Pss:")?,
-        kb_field(text, "Swap:").unwrap_or(0),
-    ))
+    let mut priv_clean = None;
+    let mut priv_dirty = None;
+    let mut pss = None;
+    let mut swap = 0u64;
+    let mut saw_swap = false;
+    for line in text.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        match key {
+            "Pss" => pss = parse_kb_rest(rest),
+            "Private_Clean" => priv_clean = parse_kb_rest(rest),
+            "Private_Dirty" => priv_dirty = parse_kb_rest(rest),
+            "Swap" => {
+                swap = parse_kb_rest(rest).unwrap_or(0);
+                saw_swap = true;
+            }
+            _ => continue,
+        }
+        if priv_clean.is_some() && priv_dirty.is_some() && pss.is_some() && saw_swap {
+            break;
+        }
+    }
+    let private = priv_clean?.checked_add(priv_dirty?)?;
+    Some((private, pss?, swap))
 }
 
 #[cfg(all(test, target_os = "linux"))]
