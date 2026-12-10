@@ -811,7 +811,8 @@ fn held_zombies_note<'a>(
     locale: Locale,
 ) -> String {
     let english = locale == Locale::English;
-    let mut by_parent: Vec<(u32, Vec<&(u32, String, u32)>)> = Vec::new();
+    type HeldZombie = (u32, String, u32);
+    let mut by_parent: Vec<(u32, Vec<&HeldZombie>)> = Vec::new();
     for h in held {
         match by_parent.iter_mut().find(|(pp, _)| *pp == h.2) {
             Some((_, list)) => list.push(h),

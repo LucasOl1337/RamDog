@@ -21,6 +21,9 @@ fn main() {
             res.set_manifest_file("assets/ramdog.manifest");
         }
 
-        res.compile().expect("embed ramdog.ico");
+        if let Err(err) = res.compile() {
+            eprintln!("embed ramdog.ico failed: {err}");
+            std::process::exit(1);
+        }
     }
 }

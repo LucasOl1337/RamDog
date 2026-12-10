@@ -7,16 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::categories::Category;
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Locale {
+    #[default]
     Portuguese,
     English,
-}
-
-impl Default for Locale {
-    fn default() -> Self {
-        Self::Portuguese
-    }
 }
 
 impl Locale {
@@ -154,6 +149,7 @@ pub enum BootGroup {
     Flat,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl BootGroup {
     pub const ALL: [BootGroup; 5] = [
         BootGroup::StatusPhase,
@@ -163,6 +159,7 @@ impl BootGroup {
         BootGroup::Flat,
     ];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         self.label_for(Locale::Portuguese)
     }
@@ -278,6 +275,7 @@ impl MemMetric {
     #[cfg(not(target_os = "linux"))]
     pub const ALL: [MemMetric; 3] = [MemMetric::WorkingSet, MemMetric::Private, MemMetric::Commit];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         self.label_for(Locale::Portuguese)
     }
@@ -307,6 +305,7 @@ impl MemMetric {
     }
 
     /// Rótulo curto para o cabeçalho da coluna.
+    #[allow(dead_code)]
     pub fn short(self) -> &'static str {
         self.short_for(Locale::Portuguese)
     }
@@ -327,6 +326,7 @@ impl MemMetric {
         }
     }
 
+    #[allow(dead_code)]
     pub fn tip(self) -> &'static str {
         self.tip_for(Locale::Portuguese)
     }
@@ -334,16 +334,16 @@ impl MemMetric {
     pub fn tip_for(self, locale: Locale) -> &'static str {
         #[cfg(target_os = "linux")]
         {
-            return match (self, locale) {
-            (MemMetric::WorkingSet, Locale::Portuguese) => "RAM residente (RSS), incluindo páginas compartilhadas. A soma pode contar a mesma página em vários processos.",
-            (MemMetric::WorkingSet, Locale::English) => "Resident RAM (RSS), including shared pages. The sum may count the same page in several processes.",
-            (MemMetric::Proportional, Locale::Portuguese) => "RAM de cada processo, com a memória compartilhada dividida entre quem usa: a soma não conta a mesma coisa duas vezes. Totais incluem apenas leituras acessíveis; — indica indisponível.",
-            (MemMetric::Proportional, Locale::English) => "RAM used by each process, with shared memory split among the processes using it, so the sum never counts the same page twice. Totals include readable values only; — means unavailable.",
-            (MemMetric::Private, Locale::Portuguese) => "RAM exclusiva (USS): Private_Clean + Private_Dirty de smaps_rollup. Totais incluem apenas leituras acessíveis; — indica indisponível.",
-            (MemMetric::Private, Locale::English) => "Private RAM (USS): Private_Clean + Private_Dirty from smaps_rollup. Totals include readable values only; — means unavailable.",
-            (MemMetric::Commit, Locale::Portuguese) => "Espaço de endereçamento virtual reservado. Não representa RAM consumida nem memória confirmada (commit).",
-            (MemMetric::Commit, Locale::English) => "Reserved virtual address space. It does not represent RAM consumed or committed memory.",
-        };
+            match (self, locale) {
+                (MemMetric::WorkingSet, Locale::Portuguese) => "RAM residente (RSS), incluindo páginas compartilhadas. A soma pode contar a mesma página em vários processos.",
+                (MemMetric::WorkingSet, Locale::English) => "Resident RAM (RSS), including shared pages. The sum may count the same page in several processes.",
+                (MemMetric::Proportional, Locale::Portuguese) => "RAM de cada processo, com a memória compartilhada dividida entre quem usa: a soma não conta a mesma coisa duas vezes. Totais incluem apenas leituras acessíveis; — indica indisponível.",
+                (MemMetric::Proportional, Locale::English) => "RAM used by each process, with shared memory split among the processes using it, so the sum never counts the same page twice. Totals include readable values only; — means unavailable.",
+                (MemMetric::Private, Locale::Portuguese) => "RAM exclusiva (USS): Private_Clean + Private_Dirty de smaps_rollup. Totais incluem apenas leituras acessíveis; — indica indisponível.",
+                (MemMetric::Private, Locale::English) => "Private RAM (USS): Private_Clean + Private_Dirty from smaps_rollup. Totals include readable values only; — means unavailable.",
+                (MemMetric::Commit, Locale::Portuguese) => "Espaço de endereçamento virtual reservado. Não representa RAM consumida nem memória confirmada (commit).",
+                (MemMetric::Commit, Locale::English) => "Reserved virtual address space. It does not represent RAM consumed or committed memory.",
+            }
         }
         #[cfg(not(target_os = "linux"))]
         match (self, locale) {

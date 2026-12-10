@@ -221,8 +221,10 @@ fn run() -> eframe::Result<()> {
     let cfg = config::Config::load();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("RamDog")
-        .with_app_id("ramdog")
-        .with_icon(app_icon());
+        .with_app_id("ramdog");
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     viewport = if cfg.mini {
         viewport
             .with_inner_size([app::MINI_W, app::MINI_H])
@@ -264,14 +266,14 @@ impl ViewportBuilderExt for egui::ViewportBuilder {
     }
 }
 
-fn app_icon() -> egui::IconData {
+fn app_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(include_bytes!("../assets/ramdog-256.png"))
-        .expect("ramdog icon")
+        .ok()?
         .into_rgba8();
     let (width, height) = img.dimensions();
-    egui::IconData {
+    Some(egui::IconData {
         rgba: img.into_raw(),
         width,
         height,
-    }
+    })
 }

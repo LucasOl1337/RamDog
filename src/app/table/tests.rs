@@ -311,8 +311,8 @@ fn memory_metric_switches_drive_filtering_sorting_and_subtrees() {
     #[cfg(target_os = "linux")]
     {
         table.set_metric(MemMetric::Proportional);
-        assert!(table.subtree_memory_available(2) == false);
-        assert!(table.subtree_memory_available(1) == false);
+        assert!(!table.subtree_memory_available(2));
+        assert!(!table.subtree_memory_available(1));
         assert_eq!(table.subtree_mem(1), 12 * MB);
     }
 }
@@ -404,8 +404,10 @@ fn hover_freezes_order_reconciles_exits_and_tracks_born_frozen_until_thaw() {
     let mut p2 = proc_info(2, "two", 40);
     p2.cpu_pct = 43.0;
     p2.cpu_raw_pct = 43.0;
-    let mut sys = SysSample::default();
-    sys.cpu_pct = Some(100.0);
+    let sys = SysSample {
+        cpu_pct: Some(100.0),
+        ..SysSample::default()
+    };
     table.ingest(
         vec![proc_info(1, "one", 5), p2, p3],
         MemStatus::default(),
@@ -518,11 +520,15 @@ fn system_rows_and_cpu_gap_interleave_by_value_without_splitting_open_apps() {
     small.cpu_pct = 5.0;
     small.cpu_raw_pct = 5.0;
 
-    let mut mem = MemStatus::default();
-    mem.total_phys = 4096 * MB;
-    mem.avail_phys = 2096 * MB; // 2000 MB used
-    let mut kernel = KernelMem::default();
-    kernel.ok = true;
+    let mem = MemStatus {
+        total_phys: 4096 * MB,
+        avail_phys: 2096 * MB, // 2000 MB used
+        ..MemStatus::default()
+    };
+    let mut kernel = KernelMem {
+        ok: true,
+        ..KernelMem::default()
+    };
     #[cfg(target_os = "linux")]
     {
         kernel.linux.kernel = 400 * MB;
@@ -533,8 +539,10 @@ fn system_rows_and_cpu_gap_interleave_by_value_without_splitting_open_apps() {
         kernel.paged_pool = 400 * MB;
         kernel.nonpaged_pool = 200 * MB;
     }
-    let mut sys = SysSample::default();
-    sys.cpu_pct = Some(66.0); // listed = 45%, unlisted = 21% -> sits between brave (40%) and small (5%)
+    let sys = SysSample {
+        cpu_pct: Some(66.0), // listed = 45%, unlisted = 21% -> sits between brave (40%) and small (5%)
+        ..SysSample::default()
+    };
 
     let mut table = ProcessTable::new(16, MemMetric::Private, Locale::Portuguese);
     table.ingest(
@@ -602,8 +610,10 @@ fn cpu_gap_summary_aggregates_repeated_names_and_handles_empty_attribution() {
     let mut parent2 = proc_info(2, "node", 1);
     parent2.cpu_children_pct = 11.0;
 
-    let mut sys = SysSample::default();
-    sys.cpu_pct = Some(100.0);
+    let sys = SysSample {
+        cpu_pct: Some(100.0),
+        ..SysSample::default()
+    };
 
     // First build with only parents (under hover next tick so clang++ and cue4mesh are born_frozen).
     let mut table = ProcessTable::new(16, MemMetric::Private, Locale::Portuguese);
@@ -709,7 +719,8 @@ fn bench_process_refresh_pipeline() {
     // Build 800 realistic desktop processes (browsers, AI agents, dev tools, games, daemons, trees).
     const N: u32 = 800;
     let mut procs = Vec::with_capacity(N as usize);
-    let templates: [(&str, &str, &str, Option<&str>, Option<&str>); 10] = [
+    type ProcTemplate<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, Option<&'a str>);
+    let templates: [ProcTemplate<'_>; 10] = [
         (
             "chrome",
             "/opt/google/chrome/chrome",
@@ -879,7 +890,7 @@ fn bench_process_refresh_pipeline() {
     for _ in 0..5 {
         table.ingest(
             procs.clone(),
-            mem.clone(),
+            mem,
             kernel.clone(),
             &sys,
             &overrides,
@@ -893,7 +904,7 @@ fn bench_process_refresh_pipeline() {
         let t0 = Instant::now();
         table.ingest(
             std::hint::black_box(batch),
-            mem.clone(),
+            mem,
             kernel.clone(),
             &sys,
             &overrides,

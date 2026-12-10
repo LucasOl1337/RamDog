@@ -294,7 +294,7 @@ pub fn parse_acf_name(text: &str) -> Option<String> {
     if name.is_empty() {
         None
     } else {
-        Some(name.replace('®', "").replace('™', "").trim().to_string())
+        Some(name.replace(['®', '™'], "").trim().to_string())
     }
 }
 
@@ -543,7 +543,7 @@ fn is_generic_title(title: &str) -> bool {
 }
 
 fn title_case(stem: &str) -> String {
-    stem.split(|c: char| c == '-' || c == '_' || c == '.')
+    stem.split(['-', '_', '.'])
         .filter(|s| !s.is_empty())
         .map(|s| {
             let mut c = s.chars();
@@ -603,6 +603,7 @@ pub fn leftover_reason_for(
     None
 }
 
+#[allow(dead_code)]
 pub fn state_label(
     kernel_state: Option<char>,
     focused: bool,
@@ -618,6 +619,7 @@ pub fn state_label(
     )
 }
 
+#[allow(dead_code)]
 pub fn state_label_for(
     kernel_state: Option<char>,
     focused: bool,

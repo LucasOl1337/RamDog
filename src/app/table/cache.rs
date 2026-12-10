@@ -91,7 +91,9 @@ impl RowCache {
         shown_count: usize,
         group_pids: impl Fn(usize) -> Option<&'a [u32]>,
     ) {
-        let rows = self.rows.take().expect("reconcile requires cached rows");
+        let Some(rows) = self.rows.take() else {
+            return;
+        };
         let mut collapsed_singles: HashSet<u32> = HashSet::new();
         for r in &rows {
             if let Row::AppHeader { gi } = *r {

@@ -189,6 +189,7 @@ impl ProcessTable {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn ingest(
         &mut self,
         procs: Vec<ProcInfo>,
@@ -939,8 +940,8 @@ impl ProcessTable {
         self.groups.extend(groups);
         let searching = !search_lower.is_empty();
         let mut rows: Vec<Row> = Vec::with_capacity(added + 8);
-        for gi in base..(base + added) {
-            let g = &self.groups[gi];
+        for (offset, g) in self.groups[base..base + added].iter().enumerate() {
+            let gi = base + offset;
             if g.pids.len() < 2 {
                 rows.push(Row::Proc {
                     pid: g.pids[0],
@@ -1002,7 +1003,7 @@ impl ProcessTable {
                 oldest = p.create_time;
             }
             let id = identity::of(p);
-            if best.as_ref().map(|b| identity::richness(b)).unwrap_or(0) < identity::richness(&id) {
+            if best.as_ref().map(identity::richness).unwrap_or(0) < identity::richness(&id) {
                 if let Some(o) = &id.origin {
                     origin = o.clone();
                 }
@@ -1073,7 +1074,7 @@ impl ProcessTable {
                     g.vram_known.then_some(g.vram),
                 )
             {
-                dropped_pids.extend(g.pids.drain(..));
+                dropped_pids.append(&mut g.pids);
             }
         }
         self.groups = gs;

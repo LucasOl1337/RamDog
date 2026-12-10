@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::procs::ProcInfo;
 
 /// Peso do tempo aberto em relação ao tempo em foco no score do ranking.
+#[cfg_attr(not(windows), allow(dead_code))]
 const OPEN_WEIGHT: f64 = 0.5;
 /// Intervalo mínimo entre duas contagens. Abaixo disso o tick sai fora — não vale
 /// mexer no mapa a cada amostra de 1 s.
@@ -79,6 +80,7 @@ impl Tracker {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn apps(&self) -> &HashMap<String, AppUsage> {
         &self.apps
     }
@@ -157,7 +159,7 @@ impl Tracker {
             .iter()
             .map(|(k, a)| (k.clone(), a.open_secs))
             .collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         for (k, _) in v.drain(MAX_APPS..) {
             self.apps.remove(&k);
         }
@@ -245,6 +247,7 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn file_name(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
 }
@@ -256,6 +259,7 @@ fn in_windows_dir(path_lower: &str) -> bool {
 // ---------- UserAssist ----------
 
 /// Uma linha do UserAssist já decodificada.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct UaEntry {
     /// Caminho absoluto quando o nome trazia um; vazio para identificador de app.
     pub path: String,
@@ -270,6 +274,7 @@ pub struct UaEntry {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn user_assist() -> Vec<UaEntry> {
     Vec::new()
 }
@@ -324,6 +329,7 @@ pub fn user_assist() -> Vec<UaEntry> {
 }
 
 /// Nome do arquivo sem extensão, em minúsculo.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn stem(path: &str) -> String {
     let n = file_name(path).to_lowercase();
     n.strip_suffix(".exe").unwrap_or(&n).to_string()
@@ -333,6 +339,7 @@ fn stem(path: &str) -> String {
 /// `com.squirrel.Discord.Discord`) ao pedaço que costuma ser o nome do executável.
 /// Devolve vazio quando não sobra nada confiável — casar por token curto daria falso
 /// positivo, e um ranking com app errado é pior que um ranking mais curto.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn id_token(name: &str) -> String {
     let base = name.split('!').next().unwrap_or(name);
     let base = base.split('.').next_back().unwrap_or(base);
@@ -349,6 +356,7 @@ fn id_token(name: &str) -> String {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn rot13(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -359,6 +367,7 @@ fn rot13(s: &str) -> String {
         .collect()
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn filetime_to_unix(ft: i64) -> i64 {
     if ft <= 0 {
         return 0;
@@ -369,6 +378,7 @@ fn filetime_to_unix(ft: i64) -> i64 {
 /// Nomes do UserAssist vêm como `{GUID-da-pasta-conhecida}\resto\do\caminho`, ou já como
 /// caminho absoluto. GUID que não sabemos resolver vira `None` — sem caminho não dá para
 /// mostrar ícone nem colocar na partida.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn resolve_ua_path(name: &str, folders: &HashMap<String, String>) -> Option<String> {
     let full = if let Some(rest) = name.strip_prefix('{') {
         let (guid, tail) = rest.split_once('}')?;
@@ -389,6 +399,7 @@ fn resolve_ua_path(name: &str, folders: &HashMap<String, String>) -> Option<Stri
 /// GUIDs de KNOWNFOLDERID que aparecem no UserAssist, resolvidos por variável de ambiente.
 /// Resolver via `SHGetKnownFolderPath` seria mais correto no papel, mas exigiria montar
 /// cada GUID como struct — para este punhado de pastas a variável dá o mesmo caminho.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn known_folders() -> HashMap<String, String> {
     let mut m = HashMap::new();
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
@@ -475,6 +486,7 @@ fn known_folders() -> HashMap<String, String> {
 
 /// Uma linha do Scan: um executável, com o que se sabe do uso dele.
 #[derive(Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Ranked {
     /// Caminho real, com a caixa como está no disco.
     pub path: String,
@@ -487,6 +499,7 @@ pub struct Ranked {
 }
 
 /// Nada disto é "app que eu uso": é encanamento que roda sozinho.
+#[cfg_attr(not(windows), allow(dead_code))]
 const DENY: [&str; 14] = [
     "unins",
     "setup.exe",
@@ -506,6 +519,7 @@ const DENY: [&str; 14] = [
 
 /// Junta UserAssist + contagem local, tira ruído e ordena por score.
 /// `limit` 0 devolve tudo — é assim que a coluna "Uso" da lista é alimentada.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn rank(live: &HashMap<String, AppUsage>, ua: &[UaEntry], limit: usize) -> Vec<Ranked> {
     let mut by_path: HashMap<String, Ranked> = HashMap::new();
 
@@ -601,6 +615,7 @@ pub fn rank(live: &HashMap<String, AppUsage>, ua: &[UaEntry], limit: usize) -> V
     out
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn keep(path_lower: &str) -> bool {
     if !path_lower.ends_with(".exe") || in_windows_dir(path_lower) {
         return false;
@@ -613,6 +628,7 @@ fn keep(path_lower: &str) -> bool {
 }
 
 /// Formata segundos como "3 h 20 min" / "45 min" / "20 s".
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn fmt_secs(s: u64) -> String {
     if s == 0 {
         return "—".into();
@@ -638,6 +654,7 @@ pub fn fmt_secs(s: u64) -> String {
 }
 
 /// "hoje", "ontem", "há 12 dias" — a partir de um unix secs.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn fmt_ago(unix: i64) -> String {
     if unix <= 0 {
         return "—".into();
@@ -709,7 +726,7 @@ mod tests {
                 linux_focus_secs: 0,
             },
         );
-        let ua = vec![UaEntry {
+        let ua = [UaEntry {
             path: String::new(),
             token: "brave".into(),
             focus_secs: 3600,
@@ -751,8 +768,8 @@ mod tests {
         println!("contagem local: {} apps", t.apps().len());
         let r = rank(t.apps(), &ua, 25);
         println!(
-            "{:<34} {:>10} {:>10} {:>7}  {}",
-            "app", "foco", "aberto", "vezes", "caminho"
+            "{:<34} {:>10} {:>10} {:>7}  caminho",
+            "app", "foco", "aberto", "vezes"
         );
         for x in &r {
             println!(

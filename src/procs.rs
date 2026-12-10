@@ -313,6 +313,7 @@ pub enum KillOutcome {
     Failed(String),
 }
 
+#[allow(dead_code)]
 impl KillOutcome {
     pub fn is_done(&self) -> bool {
         matches!(self, Self::Signaled | Self::AlreadyGone)
@@ -336,6 +337,7 @@ pub struct MemStatus {
     #[cfg(target_os = "linux")]
     pub shmem_phys: u64,
     pub total_commit: u64,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub avail_commit: u64,
     pub swap_used: u64,
     pub swap_total: u64,
@@ -910,7 +912,10 @@ fn read_launcher(pid: u32) -> Launcher {
         if status.is_err() {
             return Launcher::default();
         }
-        let peb = usize::from_le_bytes(pbi[8..16].try_into().unwrap());
+        let Ok(peb_bytes): Result<[u8; 8], _> = pbi[8..16].try_into() else {
+            return Launcher::default();
+        };
+        let peb = usize::from_le_bytes(peb_bytes);
         if peb == 0 {
             return Launcher::default();
         }
@@ -1076,10 +1081,10 @@ pub(crate) fn launcher_from_env_lines(lines: &[String]) -> Launcher {
                     l.steam_app_id = v.trim().parse().ok().filter(|n| *n > 0);
                 }
             }
-            "WINEPREFIX" | "STEAM_COMPAT_DATA_PATH" => {
-                if l.wine_prefix.is_none() && !v.trim().is_empty() {
-                    l.wine_prefix = Some(v.to_string());
-                }
+            "WINEPREFIX" | "STEAM_COMPAT_DATA_PATH"
+                if l.wine_prefix.is_none() && !v.trim().is_empty() =>
+            {
+                l.wine_prefix = Some(v.to_string());
             }
             _ => {}
         }

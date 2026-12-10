@@ -83,6 +83,7 @@ pub struct App {
     /// Qual serviço roda em cada PID — o que dá nome aos svchost.exe idênticos.
     /// Relido a cada poucos segundos: o SCM é caro demais para o ritmo da amostra.
     services: HashMap<u32, Vec<(String, String)>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     services_at: Option<Instant>,
     /// Nome de todo PID já visto, para nunca mostrar só "(pid 1208 encerrado)".
     seen_names: HashMap<u32, String>,
@@ -334,6 +335,7 @@ impl App {
         self.table.invalidate();
     }
 
+    #[allow(dead_code)]
     fn gpu_pid_available(&self, pid: u32) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -1124,6 +1126,7 @@ impl App {
     /// Um bloco de medidor: rótulo e temperatura na primeira linha, número grande com o detalhe
     /// ao lado na segunda, barra na terceira. `bar` desenha a barra (a RAM usa o medidor
     /// por categoria, os outros a barra simples).
+    #[allow(clippy::too_many_arguments)]
     fn meter_tile(
         ui: &mut egui::Ui,
         w: f32,
@@ -2635,8 +2638,8 @@ impl App {
                                 txt.push_str(&format!(" ({} {sid})", locale.text("sessão", "session")));
                             }
                             ui.label(RichText::new(txt).color(purple).strong());
-                            match l.agent_pid {
-                                Some(apid) => match self.proc(apid) {
+                            if let Some(apid) = l.agent_pid {
+                                match self.proc(apid) {
                                     Some(ap) => {
                                         let r = ui.add(egui::Label::new(RichText::new(format!("→ {} ({})", ap.name, apid)).color(self.cat(apid).color())).sense(egui::Sense::click()));
                                         if r.on_hover_text(locale.text("Selecionar o processo do agente", "Select the agent process")).clicked() {
@@ -2644,8 +2647,7 @@ impl App {
                                         }
                                     }
                                     None => { ui.label(RichText::new(format!("→ PID {apid} ({})", locale.text("já encerrado", "exited"))).weak()); }
-                                },
-                                None => {}
+                                }
                             }
                         }
                         if let Some(h) = &l.host {
@@ -2941,7 +2943,7 @@ impl eframe::App for App {
             self.cfg.view = views[step % views.len()];
             self.cfg.mini = step % 10 == 8;
             self.cfg.mem_metric = MemMetric::ALL[step % MemMetric::ALL.len()];
-            self.cfg.group_apps = step % 2 == 0;
+            self.cfg.group_apps = step.is_multiple_of(2);
             self.table.set_metric(self.cfg.mem_metric);
             self.table.invalidate();
             self.selected = self
@@ -3381,11 +3383,8 @@ fn nav_item(
         egui::FontId::proportional(13.5),
         fg,
     );
-    if enabled {
-        resp.on_hover_text(tip)
-    } else {
-        resp.on_hover_text(tip)
-    }
+    let _ = enabled;
+    resp.on_hover_text(tip)
 }
 
 /// Chip de estado (em foco, sobra, protegido…): pílula com a cor a 18%.
@@ -3942,6 +3941,7 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resource_card(
         ui: &mut egui::Ui,
         w: f32,

@@ -82,6 +82,7 @@ pub fn scan_for(locale: Locale) -> Result<Layout, String> {
             .collect(),
     })
 }
+#[allow(dead_code)]
 fn selector(address: &str) -> Result<String, String> {
     selector_for(address, Locale::Portuguese)
 }
@@ -97,6 +98,7 @@ fn selector_for(address: &str, locale: Locale) -> Result<String, String> {
     }
     Ok(format!("address:{address}"))
 }
+#[allow(dead_code)]
 fn dispatch(action: &str, arg: &str) -> Result<(), String> {
     dispatch_for(action, arg, Locale::Portuguese)
 }
@@ -128,6 +130,7 @@ fn dispatch_for(action: &str, arg: &str, locale: Locale) -> Result<(), String> {
         Err(response)
     }
 }
+#[allow(dead_code)]
 fn lua_dispatch(action: &str, arg: &str) -> Result<String, String> {
     lua_dispatch_for(action, arg, Locale::Portuguese)
 }
@@ -207,6 +210,7 @@ pub fn close_window(address: &str, locale: Locale) -> Result<(), String> {
     dispatch_for("closewindow", &selector_for(address, locale)?, locale)
 }
 
+#[allow(dead_code)]
 pub fn place(address: &str, monitor: &Monitor, rect: egui::Rect) -> Result<(), String> {
     place_for(address, monitor, rect, Locale::Portuguese)
 }
@@ -334,6 +338,7 @@ pub fn capture(layout: &Layout, selected: &BTreeSet<String>) -> ScreenPreset {
             .collect(),
     }
 }
+#[allow(dead_code)]
 pub fn apply(preset: ScreenPreset) -> Result<(), String> {
     apply_for(preset, Locale::Portuguese)
 }
@@ -517,15 +522,14 @@ impl Screens {
             }
         });
         let layout = &self.layout.value;
-        if !layout.monitors.is_empty() {
-            let bounds = layout
-                .monitors
-                .iter()
-                .map(Monitor::area)
-                .reduce(|a, b| a.union(b))
-                .unwrap();
-            let scale = (ui.available_width() / bounds.width())
-                .min(230.0 / bounds.height())
+        if let Some(bounds) = layout
+            .monitors
+            .iter()
+            .map(Monitor::area)
+            .reduce(|a, b| a.union(b))
+        {
+            let scale = (ui.available_width() / bounds.width().max(1.0))
+                .min(230.0 / bounds.height().max(1.0))
                 .max(0.01);
             let (canvas, _) = ui.allocate_exact_size(bounds.size() * scale, egui::Sense::hover());
             let map = |r: egui::Rect| {
@@ -575,10 +579,8 @@ impl Screens {
                         egui::Color32::from_rgba_unmultiplied(80, 80, 90, 150)
                     },
                 );
-                if response.clicked() {
-                    if !self.selected.remove(&window.address) {
-                        self.selected.insert(window.address.clone());
-                    }
+                if response.clicked() && !self.selected.remove(&window.address) {
+                    self.selected.insert(window.address.clone());
                 }
                 if response.drag_started() {
                     if let Some(pointer) = ui.ctx().pointer_latest_pos() {

@@ -1141,7 +1141,8 @@ fn statvfs_used(dir: &str) -> Option<u64> {
 #[cfg(target_os = "linux")]
 fn tmp_top(tmpfs: &[(String, u64)]) -> Vec<(String, u64)> {
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<(Instant, Vec<(String, u64)>)>> = Mutex::new(None);
+    type TmpTopCache = Option<(Instant, Vec<(String, u64)>)>;
+    static CACHE: Mutex<TmpTopCache> = Mutex::new(None);
     const EVERY: Duration = Duration::from_secs(120);
     if let Ok(c) = CACHE.lock() {
         if let Some((at, top)) = c.as_ref() {
@@ -1963,7 +1964,7 @@ mod tests {
                     Duration::from_secs(5),
                     96,
                     1005,
-                    |pid| Some(pid),
+                    Some,
                 );
             }
             rcr_times.push(t0.elapsed().as_secs_f64() * 1000.0);

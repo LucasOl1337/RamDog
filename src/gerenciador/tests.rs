@@ -454,8 +454,8 @@ fn detached_process_started_by_an_agent_stands_on_its_own() {
         ],
         vec![],
     );
-    for i in 1..3 {
-        case.procs[i].launcher.agent = Some("Claude Code".into());
+    for proc in case.procs.iter_mut().take(3).skip(1) {
+        proc.launcher.agent = Some("Claude Code".into());
     }
     case.procs[2].name = "teimoso".into();
     case.procs[2].name_lower = "teimoso".into();

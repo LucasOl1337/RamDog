@@ -75,9 +75,7 @@ impl SysRow {
                     "Memória do kernel que nunca sai da RAM física — filas de I/O, estruturas de ",
                     "driver, buffers de rede.\n\nSempre residente, sempre invisível na lista de processos."
                 ),
-                concat!(
-                    "Kernel memory that never leaves physical RAM — I/O queues, driver structures, and network buffers.\n\nAlways resident, always invisible in the process list."
-                ),
+                "Kernel memory that never leaves physical RAM — I/O queues, driver structures, and network buffers.\n\nAlways resident, always invisible in the process list.",
             ),
             SysRow::RamFiles => locale.text(
                 concat!(
@@ -505,8 +503,9 @@ pub(super) fn calculate_pressure_snap(
             .any(|p| cats.get(&p.pid).copied().unwrap_or(Category::Other) == Category::Games),
         #[cfg(target_os = "linux")]
         zram_used: kernel.linux.zram_used,
+        #[cfg(not(target_os = "linux"))]
+        zram_used: 0,
         ram_files,
-        ..Default::default()
     }
 }
 

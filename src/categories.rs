@@ -29,6 +29,7 @@ impl Category {
         Category::Other,
     ];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         self.label_for(Locale::Portuguese)
     }
@@ -45,10 +46,12 @@ impl Category {
         }
     }
 
+    #[allow(dead_code)]
     pub fn short(self) -> &'static str {
         self.short_for(Locale::Portuguese)
     }
 
+    #[allow(dead_code)]
     pub fn short_for(self, locale: Locale) -> &'static str {
         match self {
             Category::Ai => "AI",
@@ -735,7 +738,7 @@ fn base_name(name_lower: &str) -> &str {
 }
 
 fn in_list(list: &[&str], b: &str) -> bool {
-    list.iter().any(|n| *n == b)
+    list.contains(&b)
 }
 
 /// Categoria por regra própria (sem olhar o pai). None = genérico / indefinido.
