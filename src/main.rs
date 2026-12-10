@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod ai_explain;
 mod app;
@@ -276,4 +277,294 @@ fn app_icon() -> Option<egui::IconData> {
         width,
         height,
     })
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn app_icon_decodes_embedded_png_safely() {
+        let icon = super::app_icon().expect("embedded ramdog-256.png must decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), (256 * 256 * 4) as usize);
+    }
+
+    fn strip_comments_and_strings(text: &str) -> Vec<(usize, String)> {
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        let mut i = 0;
+        let mut lineno = 1usize;
+        let mut line = String::new();
+        let mut out = Vec::new();
+        let mut block_depth = 0usize;
+
+        while i < n {
+            let b = bytes[i];
+            if block_depth > 0 {
+                if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if b == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else if b == b'\n' {
+                    out.push((lineno, std::mem::take(&mut line)));
+                    lineno += 1;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                block_depth = 1;
+                i += 2;
+                continue;
+            }
+            // Raw strings: r#"..."#, br#"..."#, cr#"..."#
+            if matches!(b, b'r' | b'b' | b'c') {
+                let prev_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let mut j = i;
+                if matches!(b, b'b' | b'c') && j + 1 < n && bytes[j + 1] == b'r' {
+                    j += 1;
+                }
+                if !prev_ident && bytes[j] == b'r' {
+                    let mut k = j + 1;
+                    while k < n && bytes[k] == b'#' {
+                        k += 1;
+                    }
+                    let hashes = k - (j + 1);
+                    if k < n && bytes[k] == b'"' {
+                        line.push_str("\"\"");
+                        i = k + 1;
+                        while i < n {
+                            if bytes[i] == b'"'
+                                && i + 1 + hashes <= n
+                                && bytes[i + 1..i + 1 + hashes].iter().all(|&c| c == b'#')
+                            {
+                                i += 1 + hashes;
+                                break;
+                            }
+                            if bytes[i] == b'\n' {
+                                out.push((lineno, std::mem::take(&mut line)));
+                                lineno += 1;
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+            // Standard string literals
+            if b == b'"' {
+                line.push_str("\"\"");
+                i += 1;
+                while i < n {
+                    if bytes[i] == b'\\' && i + 1 < n {
+                        if bytes[i + 1] == b'\n' {
+                            out.push((lineno, std::mem::take(&mut line)));
+                            lineno += 1;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        out.push((lineno, std::mem::take(&mut line)));
+                        lineno += 1;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            // Char literals ('a', '\n', '"', '\'')
+            if b == b'\'' {
+                if i + 2 < n && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                    line.push_str("''");
+                    i += 3;
+                    continue;
+                }
+                if i + 1 < n && bytes[i + 1] == b'\\' {
+                    let mut k = i + 2;
+                    while k < n && bytes[k] != b'\'' && bytes[k] != b'\n' {
+                        k += 1;
+                    }
+                    if k < n && bytes[k] == b'\'' {
+                        line.push_str("''");
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+            if b == b'\n' {
+                out.push((lineno, std::mem::take(&mut line)));
+                lineno += 1;
+                i += 1;
+                continue;
+            }
+            line.push(b as char);
+            i += 1;
+        }
+        if !line.is_empty() {
+            out.push((lineno, line));
+        }
+        out
+    }
+
+    fn is_positive_cfg_test(code: &str) -> bool {
+        let mut rest = code;
+        while let Some(pos) = rest.find("#[") {
+            let after = &rest[pos + 2..];
+            let Some(end) = after.find(']') else {
+                break;
+            };
+            let attr = &after[..end];
+            if let Some(cfg_pos) = attr.find("cfg") {
+                let tail = &attr[cfg_pos + 3..];
+                if let Some(open) = tail.find('(') {
+                    let inner = &tail[open + 1..];
+                    // Strip `not(...)` clauses so `#[cfg(not(test))]` is never treated as test-only.
+                    let mut cleaned = String::with_capacity(inner.len());
+                    let mut s = inner;
+                    while let Some(np) = s.find("not(") {
+                        cleaned.push_str(&s[..np]);
+                        if let Some(close) = s[np + 4..].find(')') {
+                            s = &s[np + 4 + close + 1..];
+                        } else {
+                            s = "";
+                            break;
+                        }
+                    }
+                    cleaned.push_str(s);
+                    let has_test_word = cleaned
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .any(|tok| tok == "test");
+                    if has_test_word {
+                        return true;
+                    }
+                }
+            }
+            rest = &after[end + 1..];
+        }
+        false
+    }
+
+    fn has_forbidden_call(code: &str) -> Option<&'static str> {
+        let compact: String = code.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        for (pat, label) in [
+            (".unwrap(", ".unwrap()"),
+            (".unwrap_err(", ".unwrap_err()"),
+            (".unwrap_unchecked(", ".unwrap_unchecked()"),
+            (".expect(", ".expect()"),
+        ] {
+            if compact.contains(pat) {
+                return Some(label);
+            }
+        }
+        None
+    }
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs")
+                && path.file_name().and_then(|s| s.to_str()) != Some("tests.rs")
+            {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Ratchet preventing new `.unwrap()` / `.expect()` / `lock().unwrap()` calls in
+    /// production code across ALL platforms (including `#[cfg(windows)]` code not compiled
+    /// on Linux by Clippy).
+    #[test]
+    fn no_production_unwrap_or_expect_ratchet() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        collect_rs_files(&manifest_dir.join("src"), &mut files);
+        let build_rs = manifest_dir.join("build.rs");
+        if build_rs.is_file() {
+            files.push(build_rs);
+        }
+        files.sort();
+
+        let mut violations = Vec::new();
+        for path in files {
+            let text = std::fs::read_to_string(&path).expect("read source file");
+            let mut pending_cfg_test = false;
+            let mut cfg_test_depth: Option<i32> = None;
+            let mut brace_depth = 0i32;
+
+            for (lineno, code) in strip_comments_and_strings(&text) {
+                let trimmed = code.trim();
+                if is_positive_cfg_test(&code) {
+                    pending_cfg_test = true;
+                    if let Some(after_attr) = trimmed.rsplit(']').next().map(str::trim) {
+                        if !after_attr.is_empty() {
+                            if after_attr.contains('{') {
+                                cfg_test_depth = Some(brace_depth);
+                                pending_cfg_test = false;
+                            } else if after_attr.contains(';') || after_attr.ends_with(',') {
+                                pending_cfg_test = false;
+                            }
+                        }
+                    }
+                    brace_depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+                    if cfg_test_depth.is_some_and(|d| brace_depth <= d) {
+                        cfg_test_depth = None;
+                    }
+                    continue;
+                }
+
+                let mut single_line_test_item = false;
+                if cfg_test_depth.is_none() && pending_cfg_test {
+                    if trimmed.is_empty() || trimmed.starts_with("#[") {
+                        // wait for the annotated item
+                    } else if trimmed.contains('{') {
+                        cfg_test_depth = Some(brace_depth);
+                        pending_cfg_test = false;
+                    } else if trimmed.contains(';') || trimmed.ends_with(',') {
+                        single_line_test_item = true;
+                        pending_cfg_test = false;
+                    }
+                }
+
+                let in_test = cfg_test_depth.is_some() || single_line_test_item;
+                if !in_test {
+                    if let Some(kind) = has_forbidden_call(&code) {
+                        let rel = path.strip_prefix(&manifest_dir).unwrap_or(&path);
+                        violations.push(format!("{}:{lineno} uses {kind}: {trimmed}", rel.display()));
+                    }
+                }
+
+                brace_depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+                if cfg_test_depth.is_some_and(|d| brace_depth <= d) {
+                    cfg_test_depth = None;
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "Found forbidden production unwrap/expect calls:\n{}",
+            violations.join("\n")
+        );
+    }
 }

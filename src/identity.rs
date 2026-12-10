@@ -1072,4 +1072,27 @@ mod tests {
             assert_ne!(of(&upper).key, of(&lower).key);
         }
     }
+
+    #[test]
+    fn parse_steam_id_and_project_from_path_handle_priority_and_overflow_edges() {
+        // compatdata takes priority over rungameid regardless of order in text
+        assert_eq!(
+            parse_steam_id("steam://rungameid/111 /compatdata/222/pfx"),
+            Some(222)
+        );
+        // Zero and overflowing IDs are rejected
+        assert_eq!(parse_steam_id("/compatdata/0/pfx"), None);
+        assert_eq!(parse_steam_id("/compatdata/999999999999999999/pfx"), None);
+        assert_eq!(parse_steam_id("short"), None);
+
+        // .venv takes priority over Projects/work
+        assert_eq!(
+            project_from_path("/home/lho/Projects/outer/inner/.venv/bin/python").as_deref(),
+            Some("inner")
+        );
+        // Hidden dirs, bin, lib are skipped after marker
+        assert_eq!(project_from_path("/home/lho/Projects/.hidden/app"), None);
+        assert_eq!(project_from_path("/home/lho/work/bin/tool"), None);
+        assert_eq!(project_from_path("/usr/bin/chrome"), None);
+    }
 }

@@ -1891,6 +1891,32 @@ mod tests {
     }
 
     #[test]
+    fn parse_stat_smaps_and_ascii_parsers_handle_malformed_and_overflow_edges() {
+        assert!(parse_stat("").is_none());
+        assert!(parse_stat("123 (only_open").is_none());
+        assert!(parse_stat("123 )reversed(").is_none());
+        // Truncated field list (< 22 fields after comm)
+        assert!(parse_stat("123 (short) S 1 123 1 0 -1").is_none());
+        // Overflowing numeric field
+        assert!(parse_stat("99999999999999999999 (big) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0").is_none());
+
+        assert_eq!(parse_ascii_u32(b""), None);
+        assert_eq!(parse_ascii_u32(b"12a"), None);
+        assert_eq!(parse_ascii_u32(b"4294967295"), Some(u32::MAX));
+        assert_eq!(parse_ascii_u32(b"4294967296"), None);
+        assert_eq!(parse_ascii_u64(""), None);
+        assert_eq!(parse_ascii_u64("-1"), None);
+        assert_eq!(parse_ascii_u64("18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_ascii_u64("18446744073709551616"), None);
+
+        // Missing Swap defaults to 0; missing Pss/Private returns None.
+        let no_swap = "Pss: 100 kB\nPrivate_Clean: 40 kB\nPrivate_Dirty: 60 kB\n";
+        assert_eq!(parse_smaps_rollup(no_swap), Some((100 * 1024, 100 * 1024, 0)));
+        assert_eq!(parse_smaps_rollup("Pss: 100 kB\nPrivate_Clean: 40 kB\n"), None);
+        assert_eq!(parse_smaps_rollup("Pss: 100 MB\nPrivate_Clean: 40 kB\nPrivate_Dirty: 60 kB\n"), None);
+    }
+
+    #[test]
     #[ignore = "micro-benchmark; run with cargo test --release bench_procfs_ -- --ignored --nocapture"]
     fn bench_procfs_refresh_and_parsers() {
         fn percentiles_ms(mut samples: Vec<f64>) -> (f64, f64) {

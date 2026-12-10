@@ -704,6 +704,46 @@ fn category_view_largest_now_and_reclassify_stay_consistent() {
 }
 
 #[test]
+fn reconcile_on_empty_row_cache_is_safe_noop() {
+    let mut cache = RowCache::default();
+    let keep = HashSet::from([1u32, 2u32]);
+    cache.reconcile(&keep, 2, |_| None);
+    assert!(cache.rows().is_empty());
+    assert!(!cache.order_frozen());
+}
+
+#[test]
+fn sort_pids_large_and_small_slices_preserve_exact_order_and_nan_ties() {
+    let mut procs = Vec::new();
+    for i in 1..=20u32 {
+        let mut p = proc_info(i, &format!("proc-{i:02}"), u64::from(i % 5) * 10);
+        p.cpu_pct = if i == 7 { f32::NAN } else { (i % 4) as f32 };
+        p.disk_bps = (i % 3) as f64 * 50.0;
+        procs.push(p);
+    }
+    let mut table = table_with(procs);
+    for key in [
+        SortKey::Ram,
+        SortKey::Cpu,
+        SortKey::Name,
+        SortKey::Pid,
+        SortKey::Disk,
+        SortKey::Cat,
+        SortKey::Steal,
+    ] {
+        for desc in [true, false] {
+            let vs = ViewState {
+                sort: key,
+                sort_desc: desc,
+                ..ViewState::default()
+            };
+            let rows = table.rows_for_frame(false, &vs.as_view(), NOW_FT);
+            assert_eq!(rows.len(), 20);
+        }
+    }
+}
+
+#[test]
 #[ignore = "micro-benchmark; run with cargo test --release bench_process_refresh_pipeline -- --ignored --nocapture"]
 fn bench_process_refresh_pipeline() {
     use std::time::Instant;

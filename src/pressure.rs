@@ -516,4 +516,30 @@ mod tests {
         assert_eq!(text, "Contention: RamDog (CPU with little RAM).");
         assert_eq!(StealKind::CheapCpu.chip_for(Locale::English), "CPU hog");
     }
+
+    #[test]
+    fn steal_kind_short_circuits_idle_and_detects_mixed_case_patterns() {
+        // Below core threshold: SwiftShader and git-credential do not fire
+        assert_eq!(
+            steal_kind(false, "--use-angle=SwiftShader-WebGL", 0.5, 512 * 1024 * 1024, 16, 10),
+            None
+        );
+        assert_eq!(
+            steal_kind(false, "GH AUTH GIT-CREDENTIAL helper", 0.5, 512 * 1024 * 1024, 16, 10),
+            None
+        );
+        // Above thresholds: case-insensitive detection fires
+        assert_eq!(
+            steal_kind(false, "--use-angle=SwiftShader-WebGL", 5.0, 512 * 1024 * 1024, 16, 10),
+            Some(StealKind::SoftwareGpu)
+        );
+        assert_eq!(
+            steal_kind(false, "GH AUTH GIT-CREDENTIAL helper", 2.0, 512 * 1024 * 1024, 16, 10),
+            Some(StealKind::CredentialSpin)
+        );
+        assert_eq!(
+            steal_kind(false, "gh auth git-credential", 1.0, 512 * 1024 * 1024, 16, 600),
+            Some(StealKind::CredentialSpin)
+        );
+    }
 }
