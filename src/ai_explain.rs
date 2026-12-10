@@ -1044,6 +1044,13 @@ mod tests {
                 resp_body
             );
             stream.write_all(http.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = reader
+                .get_ref()
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut drain = [0u8; 64];
+            while reader.read(&mut drain).unwrap_or(0) > 0 {}
         });
 
         let req = ExplainRequest {
@@ -1093,8 +1100,31 @@ mod tests {
 
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = stream.read(&mut buf);
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            // Drain full HTTP request (headers + Content-Length body) before writing 429;
+            // closing with unread POST body bytes triggers Winsock TCP RST (os error 10054).
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if content_length > 0 {
+                let mut req_body = vec![0u8; content_length];
+                let _ = reader.read_exact(&mut req_body);
+            }
+
             let body = r#"{"error":"rate_limited"}"#;
             let http = format!(
                 "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1102,6 +1132,13 @@ mod tests {
                 body
             );
             stream.write_all(http.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = reader
+                .get_ref()
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut drain = [0u8; 64];
+            while reader.read(&mut drain).unwrap_or(0) > 0 {}
         });
 
         let req = ExplainRequest {
