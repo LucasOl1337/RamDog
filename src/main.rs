@@ -2,6 +2,8 @@
 
 mod ai_explain;
 mod app;
+#[cfg(target_os = "linux")]
+mod bar_stream;
 #[cfg(windows)]
 mod boot;
 #[cfg(target_os = "linux")]
@@ -119,6 +121,16 @@ fn handle_cli(args: &[String]) -> bool {
     let locale = parse_cli_locale(rest);
 
     match cmd {
+        #[cfg(target_os = "linux")]
+        "--bar-stream" => {
+            bar_stream::run(rest, false);
+            true
+        }
+        #[cfg(target_os = "linux")]
+        "--bar-once" => {
+            bar_stream::run(rest, true);
+            true
+        }
         "about" | "--about" | "projects" | "--projects" => {
             let support = vitrine::support_url();
             if want_json {
