@@ -58,6 +58,9 @@ pub(super) enum Row {
     AppHeader { gi: usize },
     /// Synthetic non-process memory row so the RAM column adds up to physical "in use".
     System { kind: SysRow, bytes: u64 },
+    /// Temporary file previews are inserted after sorting, never part of the process total.
+    #[cfg(target_os = "linux")]
+    FilePreview(Option<usize>),
     /// Synthetic CPU gap row: unlisted short-lived/kernel CPU plus processes born while frozen.
     CpuGap,
 }
@@ -270,7 +273,6 @@ impl ProcessTable {
             self.last_load1,
             self.last_gpu_pct,
             self.ncpu,
-            breakdown.ram_files,
         );
         let thieves = accounting::calculate_thieves(
             &self.procs,
@@ -313,6 +315,11 @@ impl ProcessTable {
 
     pub(super) fn mem(&self) -> &MemStatus {
         &self.mem
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn linux_mem(&self) -> &crate::procs::LinuxMem {
+        &self.kernel.linux
     }
 
     pub(super) fn ncpu(&self) -> usize {
@@ -439,11 +446,15 @@ impl ProcessTable {
     }
 
     pub(super) fn sys_row_tip(&self, kind: SysRow, locale: Locale) -> String {
-        accounting::sys_row_tip(kind, &self.procs, &self.kernel, locale)
+        accounting::sys_row_tip(kind, &self.kernel, locale)
     }
 
     pub(super) fn shown_count(&self) -> usize {
         self.row_cache.shown_count()
+    }
+
+    pub(super) fn waiting_for_rows(&self) -> usize {
+        self.born_frozen.len()
     }
 
     pub(super) fn order_frozen(&self) -> bool {
@@ -475,10 +486,24 @@ impl ProcessTable {
                 }
                 self.born_frozen = born_since_rebuild(&keep, &self.pids_at_rebuild);
                 self.reconcile_groups(&mut keep, &view.resources, now_ft);
+                let mut categories = HashMap::new();
+                if view.view == ViewMode::Category {
+                    for &pid in &keep {
+                        if let Some(p) = self.proc(pid) {
+                            let (bytes, count) = categories.entry(self.cat(pid)).or_insert((0, 0));
+                            *bytes += self.mem_of(p);
+                            *count += 1;
+                        }
+                    }
+                }
                 let groups = &self.groups;
-                self.row_cache.reconcile(&keep, shown_count, |gi| {
-                    groups.get(gi).map(|g| g.pids.as_slice())
-                });
+                self.row_cache.reconcile(
+                    &keep,
+                    shown_count,
+                    self.derived.breakdown,
+                    &categories,
+                    |gi| groups.get(gi).map(|g| g.pids.as_slice()),
+                );
                 self.row_cache.rows()
             }
             RowCacheAction::Rebuild => {
@@ -651,12 +676,20 @@ impl ProcessTable {
         {
             return Vec::new();
         }
+        // System rows reconcile with PSS. Do not mix them with virtual, RSS or USS columns.
+        #[cfg(target_os = "linux")]
+        if self.metric != MemMetric::Proportional {
+            return Vec::new();
+        }
         let b = self.derived.breakdown;
         if !b.kernel_ok {
             return Vec::new();
         }
         let mut out = b.parts();
-        out.push((SysRow::SharedAndCache, b.shared_and_cache));
+        out.push((
+            SysRow::SharedAndCache,
+            b.system_bytes(SysRow::SharedAndCache),
+        ));
         out.retain(|(_, bytes)| *bytes > 0);
         out.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
         out.into_iter()

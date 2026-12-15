@@ -315,9 +315,30 @@ mod tests {
         assert_eq!(fmt_num(-1234.5, 1, Locale::English), "-1,234.5");
         assert_eq!(fmt_num(999.0, 0, Locale::English), "999");
 
-        assert_eq!(fmt_bytes(2 * GB + 512 * MB, Locale::Portuguese), "2,50 GB");
-        assert_eq!(fmt_bytes(2 * GB + 512 * MB, Locale::English), "2.50 GB");
-        assert_eq!(fmt_bytes_short(512 * MB, Locale::English), "512 MB");
+        assert_eq!(
+            fmt_bytes(2 * GB + 512 * MB, Locale::Portuguese),
+            if cfg!(target_os = "linux") {
+                "2,50 GiB"
+            } else {
+                "2,50 GB"
+            }
+        );
+        assert_eq!(
+            fmt_bytes(2 * GB + 512 * MB, Locale::English),
+            if cfg!(target_os = "linux") {
+                "2.50 GiB"
+            } else {
+                "2.50 GB"
+            }
+        );
+        assert_eq!(
+            fmt_bytes_short(512 * MB, Locale::English),
+            if cfg!(target_os = "linux") {
+                "512 MiB"
+            } else {
+                "512 MB"
+            }
+        );
         assert_eq!(fmt_bps(1536.0 * 1024.0, Locale::English), "1.5 MB/s");
         assert_eq!(fmt_age(45), "45s");
         assert_eq!(fmt_age(125), "2min");

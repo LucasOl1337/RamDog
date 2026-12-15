@@ -13,7 +13,7 @@ use egui::TextureHandle;
 use crate::hwtemp::{HwCmd, HwTemp, HwTempReader};
 use crate::icons::{icon_for_exe, RgbaIcon};
 use crate::metrics::{Metrics, SysSample};
-use crate::procs::{kernel_mem, mem_status, KernelMem, MemStatus, ProcInfo, Sampler};
+use crate::procs::{memory_snapshot, KernelMem, MemStatus, ProcInfo, Sampler};
 
 /// Mapped desktop window captured alongside the process snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -144,8 +144,7 @@ pub fn spawn(ctx: egui::Context, interval_ms: u64) -> SamplerHandle {
                 if (due && !paused.load(Ordering::Relaxed)) || forced {
                     let t0 = Instant::now();
                     let mut procs = sampler.sample();
-                    let mem = mem_status();
-                    let kernel = kernel_mem();
+                    let (mem, kernel) = memory_snapshot();
                     let mut sys = metrics.sample();
                     let gpu_per_proc = metrics.gpu_per_process_available();
                     // Carry forward the last CPU meter value if a tick has no delta yet.

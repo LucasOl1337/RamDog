@@ -197,14 +197,13 @@ impl NvmlHandle {
                     return None;
                 }
             };
-            let get_util: FnGetUtil =
-                match load_sym!("nvmlDeviceGetUtilizationRates", FnGetUtil) {
-                    Some(f) => f,
-                    None => {
-                        libc::dlclose(lib);
-                        return None;
-                    }
-                };
+            let get_util: FnGetUtil = match load_sym!("nvmlDeviceGetUtilizationRates", FnGetUtil) {
+                Some(f) => f,
+                None => {
+                    libc::dlclose(lib);
+                    return None;
+                }
+            };
             let get_mem: FnGetMem = match load_sym!("nvmlDeviceGetMemoryInfo", FnGetMem) {
                 Some(f) => f,
                 None => {
@@ -239,15 +238,14 @@ impl NvmlHandle {
                 return None;
             }
             let mut buf = [0u8; 96];
-            let raw_name = if get_name(device, buf.as_mut_ptr() as *mut c_char, buf.len() as c_uint)
-                == 0
-            {
-                CStr::from_ptr(buf.as_ptr() as *const c_char)
-                    .to_string_lossy()
-                    .into_owned()
-            } else {
-                "NVIDIA GPU".into()
-            };
+            let raw_name =
+                if get_name(device, buf.as_mut_ptr() as *mut c_char, buf.len() as c_uint) == 0 {
+                    CStr::from_ptr(buf.as_ptr() as *const c_char)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    "NVIDIA GPU".into()
+                };
             let name = shorten_gpu_name(&raw_name);
             Some(Self {
                 lib,
@@ -277,7 +275,10 @@ impl NvmlHandle {
                 used: 0,
             };
             let (vram_used_gb, vram_total_gb) = if (self.get_mem)(self.device, &mut mem) == 0 {
-                (round2(mem.used as f64 / GIB), round2(mem.total as f64 / GIB))
+                (
+                    round2(mem.used as f64 / GIB),
+                    round2(mem.total as f64 / GIB),
+                )
             } else {
                 (0.0, 0.0)
             };
@@ -514,8 +515,7 @@ impl HwmonCache {
                     cache.pump_fans.push(p);
                 } else if label.contains("cpu") {
                     cache.cpu_fans.push(p);
-                } else if label.contains("sys") || label.contains("case") || label.contains("cha")
-                {
+                } else if label.contains("sys") || label.contains("case") || label.contains("cha") {
                     cache.case_fans.push(p);
                 }
             }
@@ -633,7 +633,11 @@ fn read_ram(dimm_temp: Option<f32>, zram_paths: &[PathBuf]) -> RamFrame {
     let mut zram_used: u64 = 0;
     for p in zram_paths {
         if let Ok(t) = fs::read_to_string(p) {
-            if let Some(v) = t.split_whitespace().nth(2).and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(v) = t
+                .split_whitespace()
+                .nth(2)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 zram_used = zram_used.saturating_add(v);
             }
         }
@@ -999,7 +1003,11 @@ fn read_proc_stat(pid: u32, page_size: u64) -> Option<(String, u64, u64)> {
     let utime = it.nth(11)?.parse::<u64>().ok()?;
     let stime = it.next()?.parse::<u64>().ok()?;
     let rss_pages = it.nth(8)?.parse::<u64>().ok()?;
-    Some((comm, utime.saturating_add(stime), rss_pages.saturating_mul(page_size)))
+    Some((
+        comm,
+        utime.saturating_add(stime),
+        rss_pages.saturating_mul(page_size),
+    ))
 }
 
 fn read_pss_bytes(pid: u32) -> Option<u64> {

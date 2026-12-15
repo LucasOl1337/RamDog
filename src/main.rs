@@ -65,6 +65,8 @@ mod sweep;
 #[cfg(windows)]
 mod sys;
 mod thermal;
+#[cfg(target_os = "linux")]
+mod tmpfs_linux;
 mod usage;
 mod vitrine;
 

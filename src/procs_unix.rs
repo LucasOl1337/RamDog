@@ -5,6 +5,8 @@
 //! queimada no refresh. Aqui não se abre `/proc/*/task`, não se segura FD, e o que
 //! não muda (exe, cmdline, environ) é lido uma vez por (pid, starttime).
 
+#[cfg(target_os = "linux")]
+use super::{KernelMem, LinuxMem, LinuxProcessMemory};
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
@@ -18,7 +20,7 @@ use super::{launcher_from_env_lines, KillOutcome, MemStatus, ProcInfo};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 /// Internal local-substitutable seam for `/proc` and `/sys` roots so `Sampler`,
-/// `mem_status`, and `linux_mem` can be tested end-to-end against temp directories.
+/// `mem_status`, and `memory_snapshot` can be tested end-to-end against temp directories.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 struct ProcFs {
@@ -166,7 +168,7 @@ pub struct Sampler {
     #[cfg(target_os = "linux")]
     live: HashMap<(u32, u64), Live>,
     #[cfg(target_os = "linux")]
-    smaps: HashMap<ProcessKey, CachedRead<(u64, u64, u64)>>,
+    smaps: HashMap<ProcessKey, CachedRead<LinuxProcessMemory>>,
     #[cfg(target_os = "linux")]
     fds: HashMap<ProcessKey, CachedRead<u32>>,
     /// Instante da amostra anterior: a janela que o medidor do topo também mede.
@@ -299,8 +301,11 @@ impl Sampler {
             });
         }
 
+        // Kernel threads have no user-space mappings. Spending the limited
+        // smaps/fd budget on them delays real process measurements.
         let candidates: Vec<_> = parsed
             .iter()
+            .filter(|p| !p.kthread)
             .map(|p| ((p.pid, p.stat.starttime), p.rss))
             .collect();
         let procfs = &self.procfs;
@@ -428,11 +433,9 @@ impl Sampler {
                     at: now,
                 },
             );
-            let smaps = cached_value(&self.smaps, &key);
-            let linux_memory = smaps.map(|m| (m.0, m.1));
-            let swap = smaps.map(|m| m.2).unwrap_or(0);
+            let linux_memory = cached_value(&self.smaps, &key);
             let private_ws = linux_memory
-                .map(|m| m.0)
+                .map(|m| m.uss)
                 .unwrap_or_else(|| p.rss.saturating_sub(p.shared));
             let name = if p.stat.name.is_empty() {
                 format!("[pid {}]", p.pid)
@@ -452,7 +455,7 @@ impl Sampler {
                 exe_path: st.exe_path.clone(),
                 cmdline: st.cmdline.clone(),
                 linux_memory,
-                swap,
+                linux_pss_pending: !p.kthread && p.rss > 0 && !self.smaps.contains_key(&key),
                 cpu_secs: ticks as f64 / self.clk_tck.max(1) as f64,
                 private_ws,
                 working_set: p.rss,
@@ -634,18 +637,23 @@ pub fn mem_status() -> MemStatus {
 #[cfg(target_os = "linux")]
 fn mem_status_in(procfs: &ProcFs) -> MemStatus {
     let text = std::fs::read_to_string(procfs.proc_root.join("meminfo")).unwrap_or_default();
-    let total = kb_field(&text, "MemTotal:").unwrap_or(0);
-    let avail = kb_field(&text, "MemAvailable:").unwrap_or(0);
-    let free = kb_field(&text, "MemFree:").unwrap_or(0);
-    let cached = kb_field(&text, "Cached:").unwrap_or(0);
-    let buffers = kb_field(&text, "Buffers:").unwrap_or(0);
-    let reclaimable = kb_field(&text, "SReclaimable:").unwrap_or(0);
-    let shmem = kb_field(&text, "Shmem:").unwrap_or(0);
-    let swap_total = kb_field(&text, "SwapTotal:").unwrap_or(0);
-    let swap_free = kb_field(&text, "SwapFree:").unwrap_or(0);
+    parse_mem_status(&text)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_mem_status(text: &str) -> MemStatus {
+    let total = kb_field(text, "MemTotal:").unwrap_or(0);
+    let avail = kb_field(text, "MemAvailable:").unwrap_or(0);
+    let free = kb_field(text, "MemFree:").unwrap_or(0);
+    let cached = kb_field(text, "Cached:").unwrap_or(0);
+    let buffers = kb_field(text, "Buffers:").unwrap_or(0);
+    let reclaimable = kb_field(text, "SReclaimable:").unwrap_or(0);
+    let shmem = kb_field(text, "Shmem:").unwrap_or(0);
+    let swap_total = kb_field(text, "SwapTotal:").unwrap_or(0);
+    let swap_free = kb_field(text, "SwapFree:").unwrap_or(0);
     let linux_commit = match (
-        kb_field(&text, "Committed_AS:"),
-        kb_field(&text, "CommitLimit:"),
+        kb_field(text, "Committed_AS:"),
+        kb_field(text, "CommitLimit:"),
     ) {
         (Some(a), Some(b)) => Some((a, b)),
         _ => None,
@@ -1034,33 +1042,41 @@ fn kb_field(text: &str, key: &str) -> Option<u64> {
     value.checked_mul(1024)
 }
 
-/// Memória que não é de processo, lida do `/proc/meminfo`, do zram e dos tmpfs.
-/// `None` só quando o `/proc/meminfo` não abre.
+/// Uma única leitura para o total e para as parcelas. A varredura de arquivos
+/// só acontece a pedido, fora desta thread.
 #[cfg(target_os = "linux")]
-pub fn linux_mem() -> Option<super::LinuxMem> {
-    linux_mem_in(&ProcFs::system())
+pub fn memory_snapshot() -> (MemStatus, KernelMem) {
+    memory_snapshot_in(&ProcFs::system())
 }
 
 #[cfg(target_os = "linux")]
-fn linux_mem_in(procfs: &ProcFs) -> Option<super::LinuxMem> {
-    let text = std::fs::read_to_string(procfs.proc_root.join("meminfo")).ok()?;
+fn memory_snapshot_in(procfs: &ProcFs) -> (MemStatus, KernelMem) {
+    let Ok(text) = std::fs::read_to_string(procfs.proc_root.join("meminfo")) else {
+        return Default::default();
+    };
+    let mem = parse_mem_status(&text);
     let f = |k: &str| kb_field(&text, k).unwrap_or(0);
     let (zram_orig, zram_used) = zram_totals_in(procfs);
-    let tmpfs = user_tmpfs_in(procfs);
-    Some(super::LinuxMem {
-        shmem: f("Shmem:"),
+    let linux = LinuxMem {
+        shmem: mem.shmem_phys,
+        anon: kb_field(&text, "AnonPages:"),
         zram_used,
         zram_orig,
-        swap_used: f("SwapTotal:").saturating_sub(f("SwapFree:")),
-        kernel: f("SUnreclaim:")
-            + f("KernelStack:")
-            + f("PageTables:")
-            + f("SecPageTables:")
-            + f("Percpu:")
-            + f("VmallocUsed:"),
-        tmp_top: tmp_top(&tmpfs),
-        tmpfs,
-    })
+        slab: f("SUnreclaim:"),
+        stacks: f("KernelStack:"),
+        page_tables: f("PageTables:") + f("SecPageTables:"),
+        percpu: f("Percpu:"),
+        tmpfs: user_tmpfs_in(procfs),
+    };
+    let ok = mem.total_phys > 0 && kb_field(&text, "MemAvailable:").is_some();
+    (
+        mem,
+        KernelMem {
+            ok,
+            linux,
+            ..Default::default()
+        },
+    )
 }
 
 /// (dados originais, RAM ocupada) somando todos os `/sys/block/zram*`.
@@ -1136,112 +1152,18 @@ fn statvfs_used(dir: &str) -> Option<u64> {
     Some((st.f_blocks.saturating_sub(st.f_bfree)) as u64 * st.f_frsize as u64)
 }
 
-/// Maiores pastas dos tmpfs. Percorrer 15 GB de `/tmp` a cada 2 s seria desperdício,
-/// então a lista é refeita no máximo a cada 2 minutos e só para tmpfs com mais de 512 MB.
 #[cfg(target_os = "linux")]
-fn tmp_top(tmpfs: &[(String, u64)]) -> Vec<(String, u64)> {
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<(Instant, Vec<(String, u64)>)>> = Mutex::new(None);
-    const EVERY: Duration = Duration::from_secs(120);
-    if let Ok(c) = CACHE.lock() {
-        if let Some((at, top)) = c.as_ref() {
-            if at.elapsed() < EVERY {
-                return top.clone();
-            }
-        }
-    }
-    let mut top = Vec::new();
-    for (dir, used) in tmpfs {
-        if *used >= 512 * 1024 * 1024 {
-            top.extend(largest_dirs(std::path::Path::new(dir), 4));
-        }
-    }
-    top.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
-    top.truncate(6);
-    if let Ok(mut c) = CACHE.lock() {
-        *c = Some((Instant::now(), top.clone()));
-    }
-    top
-}
-
-/// Filhas de `dir` por tamanho. Se uma filha tem mais da metade da mãe, desce nela:
-/// `/tmp` → `/tmp/claude-1000` → as pastas de sessão que de fato pesam.
-#[cfg(target_os = "linux")]
-fn largest_dirs(dir: &std::path::Path, depth: u32) -> Vec<(String, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut kids: Vec<(std::path::PathBuf, u64)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let md = e.metadata().ok()?;
-            let bytes = if md.is_dir() {
-                du_bytes(&e.path())
-            } else {
-                md.blocks() * 512
-            };
-            Some((e.path(), bytes))
-        })
-        .collect();
-    kids.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
-    let total: u64 = kids.iter().map(|(_, b)| b).sum();
-    if depth > 0 {
-        if let Some((path, bytes)) = kids.first() {
-            if *bytes > total / 2 && path.is_dir() {
-                let mut out = largest_dirs(path, depth - 1);
-                if !out.is_empty() {
-                    out.extend(
-                        kids.iter()
-                            .skip(1)
-                            .filter(|(_, b)| *b >= 64 * 1024 * 1024)
-                            .map(|(p, b)| (p.display().to_string(), *b)),
-                    );
-                    return out;
-                }
-            }
-        }
-    }
-    kids.into_iter()
-        .filter(|(_, b)| *b >= 64 * 1024 * 1024)
-        .map(|(p, b)| (p.display().to_string(), b))
-        .collect()
-}
-
-#[cfg(target_os = "linux")]
-fn du_bytes(path: &std::path::Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    let mut bytes = 0;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let Ok(md) = e.metadata() else { continue };
-            if md.file_type().is_symlink() {
-                continue;
-            }
-            if md.is_dir() {
-                stack.push(e.path());
-            } else {
-                bytes += md.blocks() * 512;
-            }
-        }
-    }
-    bytes
-}
-
-#[cfg(target_os = "linux")]
-/// (privado, PSS, swap). Swap ausente (kernel sem swap) vale zero, não invalida a leitura.
-fn parse_smaps_rollup(text: &str) -> Option<(u64, u64, u64)> {
-    let private =
-        kb_field(text, "Private_Clean:")?.checked_add(kb_field(text, "Private_Dirty:")?)?;
-    Some((
-        private,
-        kb_field(text, "Pss:")?,
-        kb_field(text, "Swap:").unwrap_or(0),
-    ))
+fn parse_smaps_rollup(text: &str) -> Option<LinuxProcessMemory> {
+    let uss = kb_field(text, "Private_Clean:")?.checked_add(kb_field(text, "Private_Dirty:")?)?;
+    Some(LinuxProcessMemory {
+        uss,
+        pss: kb_field(text, "Pss:")?,
+        anon: kb_field(text, "Pss_Anon:"),
+        file: kb_field(text, "Pss_File:"),
+        shmem: kb_field(text, "Pss_Shmem:"),
+        swap: kb_field(text, "Swap:").unwrap_or(0),
+        swap_pss: kb_field(text, "SwapPss:"),
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1276,11 +1198,23 @@ mod tests {
     #[test]
     fn private_and_proportional_memory_are_not_rss() {
         let text = "Rss: 900 kB\nPss: 450 kB\nPrivate_Clean: 100 kB\nPrivate_Dirty: 200 kB\n";
-        assert_eq!(parse_smaps_rollup(text), Some((300 * 1024, 450 * 1024, 0)));
-        let swapped = format!("{text}Swap: 2048 kB\n");
+        let base = LinuxProcessMemory {
+            uss: 300 * 1024,
+            pss: 450 * 1024,
+            ..Default::default()
+        };
+        assert_eq!(parse_smaps_rollup(text), Some(base));
+        let swapped = format!("{text}Swap: 2048 kB\nSwapPss: 1024 kB\nPss_Anon: 350 kB\nPss_File: 80 kB\nPss_Shmem: 20 kB\n");
         assert_eq!(
             parse_smaps_rollup(&swapped),
-            Some((300 * 1024, 450 * 1024, 2048 * 1024))
+            Some(LinuxProcessMemory {
+                anon: Some(350 * 1024),
+                file: Some(80 * 1024),
+                shmem: Some(20 * 1024),
+                swap: 2048 * 1024,
+                swap_pss: Some(1024 * 1024),
+                ..base
+            })
         );
         assert_eq!(parse_smaps_rollup("Rss: 900 kB"), None);
         assert_eq!(kb_field("Pss: invalid kB", "Pss:"), None);
@@ -1670,8 +1604,9 @@ mod tests {
         assert_eq!(p100.cwd.as_deref(), Some("/tmp/project"));
         assert_eq!(p100.launcher.unit.as_deref(), Some("my-app.service"));
         assert!(p100.launcher.user_unit);
-        assert_eq!(p100.linux_memory, Some((1024 * 1024, 1536 * 1024)));
-        assert_eq!(p100.swap, 256 * 1024);
+        let details = p100.linux_memory.unwrap();
+        assert_eq!((details.uss, details.pss), (1024 * 1024, 1536 * 1024));
+        assert_eq!(details.swap, 256 * 1024);
         assert_eq!(p100.handles, Some(2));
         assert!(p100.uid.is_some());
 
@@ -1683,7 +1618,7 @@ mod tests {
         assert_eq!(p300.raw_ppid, 200);
         assert_eq!(p300.ppid, 0);
 
-        // Verify mem_status_in and linux_mem_in against the same fake ProcFs.
+        // Verify mem_status_in and memory_snapshot_in against the same fake ProcFs.
         let ms = mem_status_in(&procfs);
         assert_eq!(ms.total_phys, 16_000_000 * 1024);
         assert_eq!(ms.avail_phys, 8_000_000 * 1024);
@@ -1695,10 +1630,13 @@ mod tests {
         assert_eq!(ms.swap_used, 1_000_000 * 1024);
         assert_eq!(ms.linux_commit, Some((9_000_000 * 1024, 8_000_000 * 1024)));
 
-        let lm = linux_mem_in(&procfs).unwrap();
+        let (same, kernel) = memory_snapshot_in(&procfs);
+        assert_eq!(same.used_phys(), ms.used_phys());
+        assert!(kernel.ok);
+        let lm = kernel.linux;
         assert_eq!(lm.zram_orig, 104_857_600);
         assert_eq!(lm.zram_used, 31_457_280);
-        assert_eq!(lm.kernel, 300_000 * 1024);
+        assert_eq!(lm.kernel_bytes(), 300_000 * 1024);
 
         let _ = std::fs::remove_dir_all(&base);
     }

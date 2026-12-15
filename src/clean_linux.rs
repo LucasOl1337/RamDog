@@ -48,8 +48,16 @@ impl Mem {
     pub fn used(&self) -> u64 {
         self.total.saturating_sub(self.available)
     }
-    /// Cache que o kernel solta sozinho sob pressão (page cache + slab recuperável).
-    pub fn droppable(&self) -> u64 {
+    /// MemAvailable already includes cache that Linux expects to reclaim.
+    /// Some of MemFree may be reserved and unavailable to applications.
+    fn available_parts(&self) -> (u64, u64) {
+        let available = self.available.min(self.total);
+        let free = self.free.min(available);
+        (free, available - free)
+    }
+
+    /// Cache excluding Shmem. Its full size is not a promise of extra free RAM.
+    fn cache_bytes(&self) -> u64 {
         (self.cached + self.buffers + self.reclaimable).saturating_sub(self.shmem)
     }
 }
@@ -721,13 +729,13 @@ impl Clean {
         section(ui, "RAM", |ui| {
             let total = m.total.max(1);
             let used = m.used();
-            let drop = m.droppable().min(total.saturating_sub(used));
+            let (free, reclaimable) = m.available_parts();
             let w = ui.available_width().min(720.0);
             let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 14.0), egui::Sense::hover());
             let p = ui.painter();
             p.rect_filled(rect, 3.0, SURFACE);
             let x_used = rect.left() + rect.width() * used as f32 / total as f32;
-            let x_cache = x_used + rect.width() * drop as f32 / total as f32;
+            let x_cache = x_used + rect.width() * reclaimable as f32 / total as f32;
             p.rect_filled(
                 egui::Rect::from_min_max(rect.min, egui::pos2(x_used, rect.max.y)),
                 3.0,
@@ -759,12 +767,6 @@ impl Clean {
                 );
                 ui.label(RichText::new("·").color(MUTED));
                 ui.label(format!(
-                    "{} {}",
-                    fmt_bytes(drop, locale),
-                    locale.text("de cache do kernel", "kernel cache")
-                ));
-                ui.label(RichText::new("·").color(MUTED));
-                ui.label(format!(
                     "{} {} {}",
                     fmt_bytes(m.available, locale),
                     locale.text("disponíveis de", "available of"),
@@ -779,9 +781,21 @@ impl Clean {
                     ));
                 }
             });
-            ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} {} {} + {} {}",
+                locale.text("Dentro do disponível,", "Included in available RAM —"),
+                fmt_bytes(free, locale),locale.text("livres", "free"),
+                fmt_bytes(reclaimable, locale),locale.text("que o Linux estima recuperar", "that Linux estimates it can reclaim")
+            )).size(12.0).color(MUTED))
+                .on_hover_text(locale.text("MemAvailable já considera o cache recuperável. A soma das parcelas pode variar por arredondamento.", "MemAvailable already accounts for reclaimable cache. The sum may vary due to rounding."));
+            ui.horizontal_wrapped(|ui| {
                 let b = ui.add_enabled(!self.drop.busy(), crate::kit::button(locale.text("Soltar cache do kernel", "Drop kernel cache")));
-                if b.on_hover_text(locale.text("sync + drop_caches + compact_memory. Pede senha.\n\nO kernel já solta esse cache sozinho quando um app precisa; isso aqui só antecipa. Vale antes de um jogo ou pra ver a RAM \"de verdade\". Arquivos recém-usados voltam a ser lidos do disco.", "sync + drop_caches + compact_memory. Requires a password.\n\nThe kernel releases this cache automatically when an app needs it; this only brings it forward. Useful before a game or to see \"real\" RAM. Recently used files will be read from disk again.")).clicked() {
+                let cache_hint = format!("{} {} (Cached + Buffers + SReclaimable − Shmem).\n\n{}",
+                    locale.text("Cache medido", "Measured cache"),fmt_bytes(m.cache_bytes(),locale),
+                    locale.text(
+                        "O Linux reaproveita o cache quando há demanda. Soltar o cache exige autorização e pode tornar o próximo acesso mais lento. A ação executa sync, drop_caches e compact_memory.",
+                        "Linux reclaims cache on demand. Dropping it requires authorization and may slow down the next access. This runs sync, drop_caches and compact_memory."
+                    ));
+                if b.on_hover_text(cache_hint).clicked() {
                     self.drop.start(drop_caches);
                 }
                 self.drop.status(ui);
@@ -999,7 +1013,27 @@ mod tests {
         let m = parse_meminfo("MemTotal:  1000 kB\nMemAvailable: 400 kB\nCached: 300 kB\nShmem: 50 kB\nSwapTotal: 0 kB\n");
         assert_eq!(m.total, 1_024_000);
         assert_eq!(m.used(), 600 * 1024);
-        assert_eq!(m.droppable(), 250 * 1024);
+        assert_eq!(m.cache_bytes(), 250 * 1024);
+    }
+
+    #[test]
+    fn availability_includes_only_the_estimated_reclaimable_part_of_cache() {
+        let mut m = Mem {
+            total: 60,
+            available: 19,
+            free: 3,
+            cached: 32,
+            buffers: 1,
+            shmem: 15,
+            reclaimable: 4,
+            ..Default::default()
+        };
+        assert_eq!(m.cache_bytes(), 22);
+        assert_eq!(m.available_parts(), (3, 16));
+        let (free, reclaim) = m.available_parts();
+        assert_eq!(m.used() + free + reclaim, m.total);
+        m.free = 20;
+        assert_eq!(m.available_parts(), (19, 0));
     }
 
     #[test]

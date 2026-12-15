@@ -268,7 +268,11 @@ fn memory_metric_switches_drive_filtering_sorting_and_subtrees() {
     parent.commit = 16 * MB;
     #[cfg(target_os = "linux")]
     {
-        parent.linux_memory = Some((3 * MB, 12 * MB));
+        parent.linux_memory = Some(crate::procs::LinuxProcessMemory {
+            uss: 3 * MB,
+            pss: 12 * MB,
+            ..Default::default()
+        });
     }
     let mut child = proc_info(2, "child", 6);
     child.ppid = 1;
@@ -525,7 +529,7 @@ fn system_rows_and_cpu_gap_interleave_by_value_without_splitting_open_apps() {
     kernel.ok = true;
     #[cfg(target_os = "linux")]
     {
-        kernel.linux.kernel = 400 * MB;
+        kernel.linux.slab = 400 * MB;
         kernel.linux.shmem = 200 * MB;
     }
     #[cfg(not(target_os = "linux"))]
@@ -536,14 +540,22 @@ fn system_rows_and_cpu_gap_interleave_by_value_without_splitting_open_apps() {
     let mut sys = SysSample::default();
     sys.cpu_pct = Some(66.0); // listed = 45%, unlisted = 21% -> sits between brave (40%) and small (5%)
 
-    let mut table = ProcessTable::new(16, MemMetric::Private, Locale::Portuguese);
+    #[cfg(target_os = "linux")]
+    for p in [&mut b1, &mut b2, &mut small] {
+        p.linux_memory = Some(crate::procs::LinuxProcessMemory {
+            pss: p.private_ws,
+            shmem: Some(0),
+            ..Default::default()
+        });
+    }
+    let mut table = ProcessTable::new(16, MemMetric::DEFAULT, Locale::Portuguese);
     table.ingest(
         vec![b1, b2, small],
         mem,
         kernel,
         &sys,
         &BTreeMap::new(),
-        MemMetric::Private,
+        MemMetric::DEFAULT,
         Locale::Portuguese,
     );
     let brave_key = crate::identity::of(table.proc(1).unwrap()).key;
@@ -580,7 +592,7 @@ fn system_rows_and_cpu_gap_interleave_by_value_without_splitting_open_apps() {
     // MemBreakdown accounting sums exactly to used physical memory.
     let b = table.derived().breakdown;
     assert_eq!(b.used, 2000 * MB);
-    assert_eq!(b.private, 1100 * MB);
+    assert_eq!(b.processes, 1100 * MB);
     assert_eq!(b.measured() + b.shared_and_cache, b.used);
 }
 
@@ -691,4 +703,182 @@ fn category_view_largest_now_and_reclassify_stay_consistent() {
         table.derived().cat_totals.get(&Category::Games),
         Some(&(400 * MB, 1))
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_global_total_uses_pss_once_and_does_not_guess_zram_ownership() {
+    use crate::procs::LinuxProcessMemory;
+    let mut app = proc_info(1, "browser", 170);
+    app.linux_memory = Some(LinuxProcessMemory {
+        uss: 170 * MB,
+        pss: 350 * MB,
+        anon: Some(200 * MB),
+        file: Some(60 * MB),
+        shmem: Some(90 * MB),
+        swap: 400 * MB,
+        swap_pss: Some(140 * MB),
+    });
+    let mut missing = proc_info(2, "unreadable", 80);
+    missing.linux_pss_pending = true;
+    let mem = MemStatus {
+        total_phys: 1500 * MB,
+        avail_phys: 500 * MB,
+        swap_total: 900 * MB,
+        swap_used: 800 * MB,
+        ..Default::default()
+    };
+    let mut kernel = KernelMem {
+        ok: true,
+        ..Default::default()
+    };
+    kernel.linux.shmem = 440 * MB;
+    kernel.linux.zram_used = 100 * MB;
+    kernel.linux.zram_orig = 700 * MB;
+    kernel.linux.slab = 60 * MB;
+    kernel.linux.stacks = 10 * MB;
+    kernel.linux.page_tables = 20 * MB;
+    kernel.linux.percpu = 10 * MB;
+    kernel.linux.tmpfs.push(("/tmp".into(), 1600 * MB));
+
+    let parts = accounting::calculate_breakdown(&[app.clone(), missing.clone()], &mem, &kernel);
+    assert_eq!((parts.unread, parts.pending), (1, 1));
+    assert_eq!(parts.processes, 350 * MB);
+    assert_eq!(parts.ram_files, 350 * MB);
+    assert_eq!(parts.zram_swap, 100 * MB);
+    assert_eq!(parts.linux_kernel, 100 * MB);
+    assert_eq!(parts.difference(), (100 * MB) as i128);
+    assert_eq!(parts.processes + parts.non_process(), mem.used_phys());
+
+    app.linux_memory.as_mut().unwrap().swap = 0;
+    app.linux_memory.as_mut().unwrap().swap_pss = None;
+    assert_eq!(
+        accounting::calculate_breakdown(&[app.clone(), missing], &mem, &kernel),
+        parts
+    );
+    app.linux_memory.as_mut().unwrap().shmem = None;
+    let old = accounting::calculate_breakdown(&[app], &mem, &kernel);
+    assert_eq!(old.unsplit_pss, 350 * MB);
+    assert_eq!(old.ram_files, 90 * MB);
+    assert_eq!(old.measured() as i128 + old.difference(), old.used as i128);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_system_rows_update_without_moving_under_the_pointer() {
+    let mut app = proc_info(1, "app", 40);
+    app.linux_memory = Some(crate::procs::LinuxProcessMemory {
+        pss: 70 * MB,
+        shmem: Some(0),
+        ..Default::default()
+    });
+    let mem = MemStatus {
+        total_phys: 200 * MB,
+        avail_phys: 20 * MB,
+        ..Default::default()
+    };
+    let mut table = ProcessTable::new(8, MemMetric::DEFAULT, Locale::Portuguese);
+    let feed = |table: &mut ProcessTable, shmem| {
+        let mut k = KernelMem {
+            ok: true,
+            ..Default::default()
+        };
+        k.linux.shmem = shmem;
+        table.ingest(
+            vec![app.clone()],
+            mem,
+            k,
+            &SysSample::default(),
+            &BTreeMap::new(),
+            MemMetric::DEFAULT,
+            Locale::Portuguese,
+        );
+    };
+    let mut vs = ViewState {
+        show_kernel_rows: true,
+        ..Default::default()
+    };
+    feed(&mut table, 90 * MB);
+    let rows = table.rows_for_frame(false, &vs.as_view(), NOW_FT);
+    assert_eq!(
+        rows[0],
+        Row::System {
+            kind: SysRow::RamFiles,
+            bytes: 90 * MB
+        }
+    );
+    feed(&mut table, 10 * MB);
+    let rows = table.rows_for_frame(true, &vs.as_view(), NOW_FT);
+    assert_eq!(
+        rows[0],
+        Row::System {
+            kind: SysRow::RamFiles,
+            bytes: 10 * MB
+        }
+    );
+    assert_eq!(
+        rows[2],
+        Row::System {
+            kind: SysRow::SharedAndCache,
+            bytes: 100 * MB
+        }
+    );
+    let rows = table.rows_for_frame(false, &vs.as_view(), NOW_FT);
+    assert_eq!(
+        rows[0],
+        Row::System {
+            kind: SysRow::SharedAndCache,
+            bytes: 100 * MB
+        }
+    );
+
+    vs.view = ViewMode::Tree;
+    feed(&mut table, 140 * MB);
+    let rows = table.rows_for_frame(false, &vs.as_view(), NOW_FT);
+    assert!(rows.contains(&Row::System {
+        kind: SysRow::RamFiles,
+        bytes: 140 * MB
+    }));
+    let b = table.derived().breakdown;
+    assert_eq!(b.difference(), -((30 * MB) as i128));
+    assert_eq!(b.measured() as i128 + b.difference(), b.used as i128);
+    for metric in [MemMetric::WorkingSet, MemMetric::Private, MemMetric::Commit] {
+        table.set_metric(metric);
+        assert!(!table
+            .rows_for_frame(false, &vs.as_view(), NOW_FT)
+            .iter()
+            .any(|r| matches!(r, Row::System { .. })));
+        assert_eq!(table.derived().breakdown, b);
+    }
+}
+
+#[test]
+fn frozen_category_headers_follow_filtered_memory_and_exits() {
+    let mut table = table_with(vec![
+        proc_info(10, "test-app", 45),
+        proc_info(14, "test-app", 35),
+        proc_info(16, "unrelated", 55),
+    ]);
+    let vs = ViewState {
+        view: ViewMode::Category,
+        search: "test-app".into(),
+        ..Default::default()
+    };
+    let rows = table.rows_for_frame(false, &vs.as_view(), NOW_FT);
+    assert!(matches!(rows[0], Row::CatHeader{count:2,total,..} if total==80*MB));
+    table.ingest(
+        vec![
+            proc_info(10, "test-app", 14),
+            proc_info(16, "unrelated", 400),
+        ],
+        MemStatus::default(),
+        KernelMem::default(),
+        &SysSample::default(),
+        &BTreeMap::new(),
+        MemMetric::Private,
+        Locale::Portuguese,
+    );
+    let rows = table.rows_for_frame(true, &vs.as_view(), NOW_FT);
+    assert!(matches!(rows[0], Row::CatHeader{count:1,total,..} if total==14*MB));
+    assert!(table.order_frozen());
 }

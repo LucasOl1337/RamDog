@@ -44,7 +44,7 @@ impl ResourceFilter {
 pub(in crate::app) fn metric_of(m: MemMetric, p: &ProcInfo) -> u64 {
     match m {
         #[cfg(target_os = "linux")]
-        MemMetric::Proportional => p.linux_memory.map(|m| m.1).unwrap_or(0),
+        MemMetric::Proportional => p.linux_memory.map(|m| m.pss).unwrap_or(0),
         MemMetric::WorkingSet => p.working_set,
         MemMetric::Private => p.private_ws,
         MemMetric::Commit => p.commit,

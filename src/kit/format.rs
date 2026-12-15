@@ -32,24 +32,44 @@ pub fn fmt_num(v: f64, decimals: usize, locale: Locale) -> String {
     out
 }
 
+// Linux reports KiB and these functions use powers of 1024 throughout.
+const LARGE: &str = if cfg!(target_os = "linux") {
+    "GiB"
+} else {
+    "GB"
+};
+const SMALL: &str = if cfg!(target_os = "linux") {
+    "MiB"
+} else {
+    "MB"
+};
+
 pub fn fmt_bytes(b: u64, locale: Locale) -> String {
+    #[cfg(target_os = "linux")]
+    if b > 0 && b < MB / 10 {
+        return if b >= 1024 {
+            format!("{} KiB", fmt_num(b as f64 / 1024.0, 1, locale))
+        } else {
+            format!("{b} B")
+        };
+    }
     if b >= GB {
-        format!("{} GB", fmt_num(b as f64 / GB as f64, 2, locale))
+        format!("{} {LARGE}", fmt_num(b as f64 / GB as f64, 2, locale))
     } else {
-        format!("{} MB", fmt_num(b as f64 / MB as f64, 1, locale))
+        format!("{} {SMALL}", fmt_num(b as f64 / MB as f64, 1, locale))
     }
 }
 
 pub fn fmt_bytes_short(b: u64, locale: Locale) -> String {
     if b >= GB {
-        format!("{} GB", fmt_num(b as f64 / GB as f64, 1, locale))
+        format!("{} {LARGE}", fmt_num(b as f64 / GB as f64, 1, locale))
     } else {
-        format!("{} MB", fmt_num(b as f64 / MB as f64, 0, locale))
+        format!("{} {SMALL}", fmt_num(b as f64 / MB as f64, 0, locale))
     }
 }
 
 pub fn fmt_gb(b: u64, locale: Locale) -> String {
-    format!("{} GB", fmt_num(b as f64 / GB as f64, 1, locale))
+    format!("{} {LARGE}", fmt_num(b as f64 / GB as f64, 1, locale))
 }
 
 /// Variable-precision percentage: one decimal below 10%, integer at or above 10%.

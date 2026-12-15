@@ -1391,8 +1391,8 @@ fn mem_of(p: &ProcInfo) -> u64 {
     // PSS quando o smaps já foi lido; senão RSS menos o compartilhado, que também não
     // conta a mesma página duas vezes.
     #[cfg(target_os = "linux")]
-    if let Some((_, pss)) = p.linux_memory {
-        return pss;
+    if let Some(m) = p.linux_memory {
+        return m.pss;
     }
     p.private_ws
 }

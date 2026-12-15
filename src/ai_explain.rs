@@ -217,9 +217,9 @@ fn round1(v: f64) -> f64 {
 
 fn proc_ram_bytes(p: &ProcInfo) -> u64 {
     #[cfg(target_os = "linux")]
-    if let Some((_, pss)) = p.linux_memory {
-        if pss > 0 {
-            return pss;
+    if let Some(m) = p.linux_memory {
+        if m.pss > 0 {
+            return m.pss;
         }
     }
     if p.working_set > 0 {

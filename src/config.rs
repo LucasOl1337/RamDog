@@ -253,8 +253,7 @@ pub enum MemMetric {
     WorkingSet,
     #[cfg(target_os = "linux")]
     Proportional,
-    /// Working set privado: só o que é exclusivo do processo. Soma abaixo do real, mas é a
-    /// única base que fecha a conta contra o "em uso" sem dupla contagem.
+    /// Working set privado ou USS. No Linux, RSS − shared é a aproximação sem smaps.
     Private,
     /// Commit (pagefile usage): o que o processo reservou, esteja na RAM ou no disco.
     Commit,
@@ -315,6 +314,9 @@ impl MemMetric {
         match self {
             #[cfg(target_os = "linux")]
             MemMetric::Proportional => locale.text("RAM", "RAM"),
+            #[cfg(target_os = "linux")]
+            MemMetric::WorkingSet => "RSS",
+            #[cfg(not(target_os = "linux"))]
             MemMetric::WorkingSet => locale.text("RAM", "RAM"),
             MemMetric::Private => locale.text("RAM priv.", "Private RAM"),
             MemMetric::Commit => {
@@ -339,8 +341,8 @@ impl MemMetric {
             (MemMetric::WorkingSet, Locale::English) => "Resident RAM (RSS), including shared pages. The sum may count the same page in several processes.",
             (MemMetric::Proportional, Locale::Portuguese) => "RAM de cada processo, com a memória compartilhada dividida entre quem usa: a soma não conta a mesma coisa duas vezes. Totais incluem apenas leituras acessíveis; — indica indisponível.",
             (MemMetric::Proportional, Locale::English) => "RAM used by each process, with shared memory split among the processes using it, so the sum never counts the same page twice. Totals include readable values only; — means unavailable.",
-            (MemMetric::Private, Locale::Portuguese) => "RAM exclusiva (USS): Private_Clean + Private_Dirty de smaps_rollup. Totais incluem apenas leituras acessíveis; — indica indisponível.",
-            (MemMetric::Private, Locale::English) => "Private RAM (USS): Private_Clean + Private_Dirty from smaps_rollup. Totals include readable values only; — means unavailable.",
+            (MemMetric::Private, Locale::Portuguese) => "RAM exclusiva (USS) de smaps_rollup. Quando falta a leitura, o RamDog usa a estimativa RSS − shared.",
+            (MemMetric::Private, Locale::English) => "Private RAM (USS) from smaps_rollup. When unavailable, RamDog estimates it from RSS − shared.",
             (MemMetric::Commit, Locale::Portuguese) => "Espaço de endereçamento virtual reservado. Não representa RAM consumida nem memória confirmada (commit).",
             (MemMetric::Commit, Locale::English) => "Reserved virtual address space. It does not represent RAM consumed or committed memory.",
         };

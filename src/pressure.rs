@@ -5,6 +5,7 @@
 //! de zero. A coluna CPU em % da máquina (16 núcleos) transformava 1,5 núcleo em "9%".
 
 use crate::config::Locale;
+use crate::kit::{fmt_gb, GB};
 
 /// Núcleos equivalentes. `100` na coluna CPU é a máquina inteira.
 pub fn cores(cpu_machine_pct: f32, ncpu: u32) -> f32 {
@@ -138,8 +139,6 @@ pub struct Snapshot {
     pub game_open: bool,
     /// RAM ocupada pelo zram. Com swap em zram "swap em uso" não é disco: é RAM comprimida.
     pub zram_used: u64,
-    /// Arquivos em tmpfs (residentes + fatia do zram), o motivo mais comum do zram encher.
-    pub ram_files: u64,
 }
 
 impl Snapshot {
@@ -152,7 +151,7 @@ impl Snapshot {
 
     /// 1 GiB de swap já faz jogo paginar. Zero total = host sem swap medido.
     pub fn swap_hot(&self) -> bool {
-        self.swap_total > 0 && self.swap_used >= 1024 * 1024 * 1024
+        self.swap_total > 0 && self.swap_used >= GB
     }
 
     /// Jogo aberto, GPU folgada e máquina disputada: o FPS não é problema de gráfico.
@@ -179,38 +178,21 @@ pub fn parse_loadavg(text: &str) -> Option<(f32, f32, f32)> {
     Some((one, five, fifteen))
 }
 
-fn fmt_gb(bytes: u64) -> String {
-    format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-}
-
-const GB: u64 = 1024 * 1024 * 1024;
-
 fn swap_text(p: &Snapshot, locale: Locale) -> String {
     let mut t = format!(
-        "{} {}",
-        locale.text("Swap em uso:", "Swap in use:"),
-        fmt_gb(p.swap_used)
+        "{} {} / {}.",
+        locale.text("Swap em uso", "Swap in use"),
+        fmt_gb(p.swap_used, locale),
+        fmt_gb(p.swap_total, locale)
     );
     if p.zram_used > 0 {
         t.push_str(&format!(
-            "{} {} {}",
-            locale.text(", no zram, que ocupa", ", in zram, taking"),
-            fmt_gb(p.zram_used),
-            locale.text("de RAM", "of RAM")
+            " {} {} {}.",
+            locale.text("O zram ocupa", "zram uses"),
+            fmt_gb(p.zram_used, locale),
+            locale.text("já incluídos na RAM", "already included in RAM")
         ));
-        if p.ram_files >= GB {
-            t.push_str(&format!(
-                "{} {} {}",
-                locale.text(
-                    "; arquivos em RAM (/tmp) somam",
-                    "; files in RAM (/tmp) add up to"
-                ),
-                fmt_gb(p.ram_files),
-                locale.text("e só saem apagando", "and only go away when deleted")
-            ));
-        }
     }
-    t.push('.');
     t
 }
 
@@ -470,7 +452,6 @@ mod tests {
             swap_used: 27 * GB,
             swap_total: 120 * GB,
             zram_used: 16 * GB,
-            ram_files: 10 * GB,
             ..Snapshot::default()
         };
         let codex = |pid| Thief {
@@ -480,8 +461,9 @@ mod tests {
             cores: 1.0,
         };
         let text = banner(&p, &[codex(1), codex(2), codex(3)]).expect("banner");
-        assert!(text.contains("no zram, que ocupa 16.0 GB de RAM"));
-        assert!(text.contains("arquivos em RAM (/tmp) somam 10.0 GB"));
+        assert!(text.contains("O zram ocupa 16,0"));
+        assert!(text.contains("já incluídos na RAM"));
+        assert!(!text.contains("/tmp"));
         assert!(text.contains("Codex ×3 (CPU alta com pouca RAM)"));
         assert_eq!(text.matches("Codex").count(), 1);
     }

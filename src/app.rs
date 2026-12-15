@@ -1,5 +1,7 @@
 //! Interface egui: lista / árvore / categorias, detalhes, kill, lock.
 
+#[cfg(target_os = "linux")]
+mod memory_linux;
 mod table;
 use table::{
     metric_available, metric_of, CpuSplit, MemBreakdown, ProcessTable, ResourceFilter, Row,
@@ -79,6 +81,8 @@ pub struct App {
     cfg_dirty: bool,
     sampler: SamplerHandle,
     table: ProcessTable,
+    #[cfg(target_os = "linux")]
+    memory: memory_linux::Explorer,
 
     /// Qual serviço roda em cada PID — o que dá nome aos svchost.exe idênticos.
     /// Relido a cada poucos segundos: o SCM é caro demais para o ritmo da amostra.
@@ -117,6 +121,7 @@ pub struct App {
     is_admin: bool,
     scroll_to_selected: bool,
     table_rect: Option<egui::Rect>,
+    pressure_height: f32,
     drains: Drains,
     boot: Boot,
     screens: Screens,
@@ -178,6 +183,8 @@ impl App {
             cfg_dirty: false,
             sampler,
             table,
+            #[cfg(target_os = "linux")]
+            memory: memory_linux::Explorer::default(),
             services: HashMap::new(),
             services_at: None,
             seen_names: HashMap::new(),
@@ -205,6 +212,7 @@ impl App {
             is_admin,
             scroll_to_selected: false,
             table_rect: None,
+            pressure_height: 0.0,
             drains: Drains::new(),
             boot: Boot::new(),
             screens: Screens::new(),
@@ -317,8 +325,13 @@ impl App {
         let Ok(pid) = text.trim().parse::<u32>() else {
             return;
         };
+        self.select_pid(pid);
+    }
+
+    fn select_pid(&mut self, pid: u32) {
         let Some(p) = self.proc(pid) else { return };
         let key = identity::of(p).key;
+        self.selected_keep = Some((p.clone(), self.cat(pid)));
         if self.cfg.mini {
             self.set_mini(false);
         }
@@ -494,11 +507,15 @@ impl App {
         ui.label(RichText::new(pct_txt).size(10.5).color(muted_pct));
     }
 
-    fn rows_for_frame(&mut self, ctx: &egui::Context, now_ft: i64) -> Vec<Row> {
-        let hovering = match (self.table_rect, ctx.pointer_latest_pos()) {
+    fn hovering_table(&self, ctx: &egui::Context) -> bool {
+        match (self.table_rect, ctx.pointer_latest_pos()) {
             (Some(r), Some(p)) => r.contains(p) && ctx.input(|i| i.pointer.has_pointer()),
             _ => false,
-        };
+        }
+    }
+
+    fn rows_for_frame(&mut self, ctx: &egui::Context, now_ft: i64) -> Vec<Row> {
+        let hovering = self.hovering_table(ctx);
         let view = TableView {
             view: self.cfg.view,
             sort: self.sort,
@@ -774,7 +791,7 @@ impl App {
         tip.push_str(&format!(
             "\n\n{}  {}",
             locale.text("Processos (privado)", "Processes (private)"),
-            fmt_bytes_short(b.private, locale)
+            fmt_bytes_short(b.processes, locale)
         ));
         if b.kernel_ok {
             for (kind, bytes) in b.parts() {
@@ -1302,6 +1319,12 @@ impl App {
                 Vec::new()
             }
             ViewMode::Clean => {
+                #[cfg(target_os = "linux")]
+                {
+                    self.memory
+                        .strip(ui, self.table.derived().breakdown, self.cfg.locale, false);
+                    ui.add_space(6.0);
+                }
                 let policy = ProtectionPolicy::new(&self.cfg.locked);
                 self.clean.ui(
                     ui,
@@ -1368,9 +1391,9 @@ impl App {
         let active = self.sort == key;
         let arrow = if active {
             if self.sort_desc {
-                " ▾"
+                " ▼"
             } else {
-                " ▴"
+                " ▲"
             }
         } else {
             ""
@@ -1402,6 +1425,12 @@ impl App {
         self.table_rect = Some(ui.max_rect());
         let now_ft = procs::now_filetime();
         let rows = self.rows_for_frame(&ui.ctx().clone(), now_ft);
+        #[cfg(target_os = "linux")]
+        let rows = {
+            let mut rows = rows;
+            self.memory.add_previews(&mut rows);
+            rows
+        };
         let n = rows.len();
         let ncpu = self.table.ncpu();
         let tree = self.cfg.view == ViewMode::Tree;
@@ -1467,33 +1496,36 @@ impl App {
             })
             .fold(1.0_f64, f64::max);
 
+        let narrow = ui.available_width() < 930.0;
+        let name_width = (ui.available_width() - 612.0).clamp(185.0, 300.0);
         let mut table = TableBuilder::new(ui)
+            .id_salt(("process_table", narrow))
             .striped(true)
             .resizable(true)
             .sense(egui::Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::initial(300.0).at_least(180.0).clip(true))
-            .column(Column::initial(96.0).at_least(72.0))
+            .column(Column::initial(name_width).at_least(165.0).clip(true))
+            .column(Column::initial(103.0).at_least(78.0))
             // Com a Disputa ligada a célula mostra "87% 14×", que não cabe em 60 px.
             .column(if disputa_on {
                 Column::initial(96.0).at_least(84.0)
             } else {
                 Column::initial(60.0).at_least(48.0)
             })
-            .column(Column::initial(56.0).at_least(44.0))
-            .column(Column::initial(68.0).at_least(52.0))
-            .column(Column::initial(72.0).at_least(56.0))
-            .column(Column::initial(68.0).at_least(52.0))
+            .column(Column::initial(if narrow { 46.0 } else { 56.0 }).at_least(44.0))
+            .column(Column::initial(70.0).at_least(52.0))
+            .column(Column::initial(if narrow { 62.0 } else { 72.0 }).at_least(56.0))
+            .column(Column::initial(if narrow { 60.0 } else { 68.0 }).at_least(52.0))
             // Não redimensionável de propósito: com `resizable`, o egui_extras congela a
             // largura do "resto" na primeira passada e a coluna não acompanha a janela ao
             // maximizar. A borda da coluna Tempo continua arrastável, e é ela que reparte.
             .column(
                 Column::remainder()
-                    .at_least(80.0)
+                    .at_least(if narrow { 24.0 } else { 67.0 })
                     .clip(true)
                     .resizable(false),
             )
-            .column(Column::exact(60.0))
+            .column(Column::exact(if narrow { 55.0 } else { 60.0 }))
             .min_scrolled_height(0.0);
         if self.scroll_to_selected {
             if let Some(sel) = self.selected {
@@ -1516,7 +1548,7 @@ impl App {
                 let ram_label = match (tree, self.cfg.mem_metric) {
                     (true, MemMetric::Private) => self.cfg.locale.text("Priv. (árvore)", "Private (tree)").to_string(),
                     (true, MemMetric::Commit) => format!("{} ({})", MemMetric::Commit.short_for(self.cfg.locale), self.cfg.locale.text("árvore", "tree")),
-                    (true, _) => format!("RAM ({})", self.cfg.locale.text("árvore", "tree")),
+                    (true, m) => format!("{} ({})", m.short_for(self.cfg.locale), self.cfg.locale.text("árvore", "tree")),
                     (false, m) => m.short_for(self.cfg.locale).to_string(),
                 };
                 header.col(|ui| {
@@ -1569,6 +1601,11 @@ impl App {
                 body.rows(ROW_H, n, |mut row: TableRow| {
                     let i = row.index();
                     match &rows[i] {
+                        #[cfg(target_os = "linux")]
+                        Row::FilePreview(index) => self.memory.file_preview(&mut row, *index, self.cfg.locale),
+                        #[cfg(target_os = "linux")]
+                        Row::System { kind, bytes } => self.system_row(&mut row, *kind, *bytes),
+                        #[cfg(not(target_os = "linux"))]
                         Row::System { kind, bytes } => {
                             let (kind, bytes) = (*kind, *bytes);
                             row.col(|ui| {
@@ -2351,7 +2388,10 @@ impl App {
         let locale = self.cfg.locale;
         let Some(sel) = self.selected else {
             // Estado vazio útil: em vez de só instruir, já responde "quem está comendo minha RAM".
-            let top = self.table.largest_now(4, self.cfg.group_apps);
+            let top = self.table.largest_now(
+                if ui.available_width() < 910.0 { 3 } else { 4 },
+                self.cfg.group_apps,
+            );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add_space(10.0);
@@ -2379,6 +2419,9 @@ impl App {
                     );
                 }
             });
+            if ui.ctx().screen_rect().height() < 520.0 {
+                return;
+            }
             ui.horizontal(|ui| {
                 ui.add_space(10.0);
                 ui.label(
@@ -2691,7 +2734,12 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         ui.label(RichText::new(locale.text("deste processo:", "this process:")).weak().size(11.5));
+                        #[cfg(not(target_os = "linux"))]
                         ui.label(RichText::new(fmt_bytes(p.working_set, locale)).strong());
+                        #[cfg(target_os = "linux")]
+                        ui.label(RichText::new(format!("PSS {} · RSS {}",
+                            p.linux_memory.map(|m| fmt_bytes(m.pss, locale)).unwrap_or_else(|| "—".into()),
+                            fmt_bytes(p.working_set, locale))).strong());
                         ui.label(
                             RichText::new(format!(
                                 "({} {} · {} {})",
@@ -2704,11 +2752,21 @@ impl App {
                             .size(11.5),
                         );
                     });
+                    #[cfg(target_os = "linux")]
+                    if let Some(m) = p.linux_memory {
+                        let value = |v: Option<u64>| v.map(|b|fmt_bytes(b,locale)).unwrap_or_else(|| "—".into());
+                        ui.label(RichText::new(format!("{} {} · {} {} · {} {} · {} {}",
+                            locale.text("Anônima", "Anonymous"),value(m.anon),
+                            locale.text("Mapeada", "File-backed"),value(m.file),
+                            locale.text("Compartilhada", "Shared"),value(m.shmem),
+                            if m.swap_pss.is_some() { "SwapPss" } else { "Swap" },
+                            fmt_bytes(m.swap_pss.unwrap_or(m.swap),locale))).weak().size(11.5));
+                    }
                     if n > 1 {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             ui.label(RichText::new(locale.text("com os filhos:", "with children:")).weak().size(11.5));
-                            ui.label(RichText::new(fmt_bytes(sub, locale)).strong().color(Color32::from_rgb(230, 190, 80)));
+                            ui.label(RichText::new(aggregate_memory_text(sub, self.table.subtree_memory_available(p.pid), locale)).strong().color(Color32::from_rgb(230, 190, 80)));
                             ui.label(RichText::new(format!("{} {n} {}", locale.text("em", "in"), locale.text("processos", "processes"))).weak().size(11.5))
                                 .on_hover_text(locale.text("É este o número que a coluna RAM mostra na visão de árvore — a soma da subárvore, não o consumo deste processo.", "This is the number shown in the RAM tree column — the subtree sum, not this process's own usage."));
                         });
@@ -2756,6 +2814,7 @@ impl App {
     }
 
     /// Conferência: quanto do "em uso" o app consegue atribuir a alguma coisa.
+    #[cfg(not(target_os = "linux"))]
     fn ui_accounting(&mut self, ui: &mut egui::Ui) {
         let locale = self.cfg.locale;
         let b = self.breakdown();
@@ -2771,34 +2830,7 @@ impl App {
         } else {
             Color32::from_rgb(200, 150, 90)
         };
-        let head = if b.kernel_ok && cfg!(target_os = "linux") {
-            // A pergunta do rodapé é "cadê o resto?": no Linux a resposta mais comum é
-            // arquivo em RAM e zram, então eles vão nomeados na própria linha.
-            let mut parts = vec![format!(
-                "{} {}",
-                fmt_gb(b.private, locale),
-                locale.text("processos", "processes")
-            )];
-            for (kind, bytes) in b.parts() {
-                if bytes >= 256 * 1024 * 1024 {
-                    let short = match kind {
-                        SysRow::RamFiles => locale.text("arquivos em RAM", "files in RAM"),
-                        SysRow::ZramSwap => locale.text("zram", "zram"),
-                        SysRow::LinuxKernel => locale.text("kernel", "kernel"),
-                        _ => kind.label_for(locale),
-                    };
-                    parts.push(format!("{} {short}", fmt_gb(bytes, locale)));
-                }
-            }
-            if b.shared_and_cache > 0 {
-                parts.push(format!(
-                    "{} {}",
-                    fmt_gb(b.shared_and_cache, locale),
-                    locale.text("resto", "other")
-                ));
-            }
-            format!("RAM {} = {}", fmt_gb(b.used, locale), parts.join(" + "))
-        } else if b.shared_and_cache > 0 {
+        let head = if b.shared_and_cache > 0 {
             format!(
                 "RAM {}: {} {} + {} {}",
                 fmt_gb(b.used, locale),
@@ -2822,7 +2854,7 @@ impl App {
                 "Composition of RAM in use, always in private memory, the only basis that does not count the same physical page twice:"
             ),
             locale.text("Processos (privado)", "Processes (private)"),
-            fmt_bytes_short(b.private, locale)
+            fmt_bytes_short(b.processes, locale)
         );
         if b.kernel_ok {
             for (kind, bytes) in b.parts() {
@@ -2843,12 +2875,6 @@ impl App {
             SysRow::SharedAndCache.label_for(locale),
             fmt_bytes_short(b.shared_and_cache, locale)
         ));
-        #[cfg(target_os = "linux")]
-        {
-            tip.push('\n');
-            tip.push_str(self.linux_memory_summary());
-            tip.push('\n');
-        }
         if overflow {
             tip.push_str(locale.text(
                 "\nAs parcelas medidas já passam do total em uso: os processos são amostrados num instante diferente da leitura de memória. O resto foi zerado em vez de negativado.\n",
@@ -2990,12 +3016,18 @@ impl eframe::App for App {
                 i.key_pressed(egui::Key::Escape),
             )
         });
-        if del && !ctx.wants_keyboard_input() {
+        #[cfg(target_os = "linux")]
+        self.memory.tick(ctx, &self.table, f5);
+        #[cfg(target_os = "linux")]
+        let memory_open = self.memory.page.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let memory_open = false;
+        if del && !memory_open && !ctx.wants_keyboard_input() {
             if let Some(pid) = self.selected {
                 self.request_kill(pid, shift);
             }
         }
-        if f2 && !ctx.wants_keyboard_input() {
+        if f2 && !memory_open && !ctx.wants_keyboard_input() {
             self.ai_open = true;
             if self.ai_outcome.is_none() && !self.ai_loading {
                 self.start_ai_explain(ctx);
@@ -3005,7 +3037,7 @@ impl eframe::App for App {
             self.sampler.force.store(true, Ordering::Relaxed);
             self.table.clear_cache();
         }
-        if esc && !ctx.wants_keyboard_input() {
+        if esc && !memory_open && !ctx.wants_keyboard_input() {
             self.selected = None;
         }
 
@@ -3033,6 +3065,7 @@ impl eframe::App for App {
             egui::TopBottomPanel::bottom("details")
                 .resizable(true)
                 .default_height(150.0)
+                .max_height((ctx.screen_rect().height() - 330.0).max(72.0))
                 .min_height(40.0)
                 .frame(
                     egui::Frame::new()
@@ -3057,13 +3090,22 @@ impl eframe::App for App {
                 ui.label(RichText::new(format!("{} {:.0} ms", locale.text("amostra", "sample"), self.sample_ms)).weak().small());
                 self.ui_sampling_controls(ui);
                 ui.separator();
+                #[cfg(target_os = "linux")]
+                self.linux_accounting(ui);
+                #[cfg(not(target_os = "linux"))]
                 self.ui_accounting(ui);
                 if self.table.order_frozen() {
                     ui.separator();
-                    ui.label(RichText::new(locale.text("ordem congelada", "order frozen")).weak().small())
+                    let born = self.table.waiting_for_rows();
+                    let label = if born > 0 {
+                        format!("+{born} {}",locale.text("na fila", "pending"))
+                    } else {
+                        locale.text("ordem congelada", "order frozen").to_string()
+                    };
+                    ui.label(RichText::new(label).weak().small())
                         .on_hover_text(locale.text(
-                            "Enquanto o mouse está sobre a tabela a ordem das linhas não muda, para você não clicar no processo errado. Valores continuam atualizando.",
-                            "While the pointer is over the table, row order stays fixed so you do not click the wrong process. Values continue updating.",
+                            "Os totais continuam atualizando. As linhas mantêm a ordem enquanto o mouse fica sobre a tabela. Tire o ponteiro para incluir os novos processos e reordenar.",
+                            "Totals keep updating. Rows keep their order while the pointer is over the table. Move the pointer away to include new processes and refresh the order.",
                         ));
                 }
                 // Os atalhos agem sobre a linha selecionada da tabela. Anunciá-los dentro
@@ -3100,6 +3142,12 @@ impl eframe::App for App {
                 } else {
                     self.ui_cards(ui);
                     ui.add_space(8.0);
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.memory
+                            .strip(ui, self.table.derived().breakdown, locale, false);
+                        ui.add_space(4.0);
+                    }
                     self.ui_pressure_banner(ui);
                     self.ui_chips(ui);
                     ui.add_space(6.0);
@@ -3118,6 +3166,8 @@ impl eframe::App for App {
         self.ui_about(ctx);
         self.ui_ai_explain(ctx);
         self.ui_purge(ctx);
+        #[cfg(target_os = "linux")]
+        self.ui_memory(ctx);
         self.ui_status(ctx);
         self.save_cfg_if_dirty();
     }
@@ -3345,7 +3395,14 @@ fn nav_item(
     tip: &str,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), NAV_ITEM_H),
+        Vec2::new(
+            ui.available_width(),
+            if ui.ctx().screen_rect().height() < 480.0 {
+                28.0
+            } else {
+                NAV_ITEM_H
+            },
+        ),
         if enabled {
             egui::Sense::click()
         } else {
@@ -3676,6 +3733,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let v = self.cfg.view;
+            let compact = ui.available_width() < 1100.0;
             let tool = Tool::of(v);
             let title = match (v, tool) {
                 (ViewMode::List, _) => self.cfg.locale.text("Processos", "Processes"),
@@ -3686,7 +3744,7 @@ impl App {
             if let Some(t) = tool {
                 self.ui_subtabs(ui, t);
             }
-            if !v.is_addon() {
+            if !v.is_addon() && !compact {
                 let count = if self.cfg.locale == Locale::Portuguese {
                     format!("{} · {} na tela", self.table.procs().len(), self.table.shown_count())
                 } else {
@@ -3695,8 +3753,8 @@ impl App {
                 ui.label(RichText::new(count).color(MUTED).size(12.5));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().button_padding = Vec2::new(12.0, 5.0);
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().button_padding = Vec2::new(if compact { 7.0 } else { 12.0 }, 5.0);
+                ui.spacing_mut().item_spacing.x = if compact { 5.0 } else { 8.0 };
                 let mini = egui::Button::new(RichText::new("Mini").size(13.0)).fill(SURFACE).stroke(Stroke::NONE).corner_radius(8.0);
                 if ui
                     .add(mini)
@@ -3716,7 +3774,11 @@ impl App {
                 }
                 if matches!(v, ViewMode::List | ViewMode::Category) {
                     let on = self.cfg.group_apps;
-                    let text = RichText::new(if on {
+                    let text = RichText::new(if compact && on {
+                        self.cfg.locale.text("Agrupar ✓", "Group ✓")
+                    } else if compact {
+                        self.cfg.locale.text("Agrupar", "Group")
+                    } else if on {
                         self.cfg.locale.text("Agrupar por app ✓", "Group by app ✓")
                     } else {
                         self.cfg.locale.text("Agrupar por app", "Group by app")
@@ -3741,17 +3803,29 @@ impl App {
                 let plain = |t: &str| egui::Button::new(RichText::new(t).size(13.0)).fill(SURFACE).stroke(Stroke::NONE).corner_radius(8.0);
                 if v == ViewMode::Tree {
                     if ui.add(plain(self.cfg.locale.text("Recolher", "Collapse"))).clicked() {
+                        #[cfg(target_os = "linux")]
+                        { self.memory.expanded = false; }
                         self.expanded.clear();
                     }
                     if ui.add(plain(self.cfg.locale.text("Expandir tudo", "Expand all"))).clicked() {
+                        #[cfg(target_os = "linux")]
+                        { self.memory.expanded = self.cfg.show_kernel_rows && v != ViewMode::Category; }
                         self.expanded = self.table.parent_pids().collect();
                     }
                 } else if self.groups_apps_in_view() {
-                    if !self.expanded_apps.is_empty() && ui.add(plain(self.cfg.locale.text("Recolher", "Collapse"))).clicked() {
+                    #[cfg(target_os = "linux")]
+                    let expanded = !self.expanded_apps.is_empty() || self.memory.expanded;
+                    #[cfg(not(target_os = "linux"))]
+                    let expanded = !self.expanded_apps.is_empty();
+                    if expanded && ui.add(plain(self.cfg.locale.text("Recolher", "Collapse"))).clicked() {
+                        #[cfg(target_os = "linux")]
+                        { self.memory.expanded = false; }
                         self.expanded_apps.clear();
                         self.table.invalidate();
                     }
                     if ui.add(plain(self.cfg.locale.text("Expandir tudo", "Expand all"))).clicked() {
+                        #[cfg(target_os = "linux")]
+                        { self.memory.expanded = self.cfg.show_kernel_rows && v != ViewMode::Category; }
                         self.expanded_apps = self.table.groups().iter().filter(|g| g.pids.len() >= 2).map(|g| g.key.clone()).collect();
                         self.table.invalidate();
                     }
@@ -3768,9 +3842,9 @@ impl App {
                             self.search.clear();
                         }
                         let te = egui::TextEdit::singleline(&mut self.search)
-                            .hint_text(self.cfg.locale.text("Buscar nome, PID ou comando", "Search name, PID, or command"))
+                            .hint_text(if compact { self.cfg.locale.text("Buscar", "Search") } else { self.cfg.locale.text("Buscar nome, PID ou comando", "Search name, PID, or command") })
                             .frame(false)
-                            .desired_width(220.0);
+                            .desired_width(if compact { 145.0 } else { 220.0 });
                         if ui.add(te).changed() {
                             self.scroll_to_selected = false;
                         }
@@ -3832,7 +3906,9 @@ impl App {
             let total = mem.total_phys.max(1);
             let ram_pct = Some(used as f32 / total as f32 * 100.0);
             let ram_temp = self.ram_temp();
-            let ram_sub = if mem.swap_total > 0 {
+            let ram_sub = if cfg!(target_os = "linux") && w < 290.0 {
+                format!("{} / {}", fmt_gb(used, locale), fmt_gb(total, locale))
+            } else if mem.swap_total > 0 {
                 format!("{} / {} · swap {}", fmt_gb(used, locale), fmt_gb(total, locale), fmt_gb(mem.swap_used, locale))
             } else {
                 format!("{} / {}", fmt_gb(used, locale), fmt_gb(total, locale))
@@ -3847,11 +3923,19 @@ impl App {
             } else {
                 locale.text("RAM física em uso", "Physical RAM in use").into()
             };
-            Self::resource_card(ui, w, self.cfg.locale.text("Memória", "Memory"), ram_pct, ram_color, &self.hist_ram, &ram_tip, locale, |ui| {
+            #[cfg(target_os = "linux")]
+            let ram_tip = format!("{}\n{} {} · {}", ram_tip, fmt_gb(mem.avail_phys, locale), locale.text("disponíveis", "available"), locale.text("Clique para conferir a conta", "Click to check the breakdown"));
+            let ram_card = Self::resource_card(ui, w, self.cfg.locale.text("Memória", "Memory"), ram_pct, ram_color, &self.hist_ram, &ram_tip, locale, |ui| {
                 Self::temp_label(ui, ram_temp);
                 ui.label(RichText::new(ram_sub).color(if press.swap_hot() { Color32::from_rgb(255, 171, 145) } else { MUTED }).size(11.5));
             });
 
+            #[cfg(target_os = "linux")]
+            if ram_card.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                self.memory.page = Some(memory_linux::Page::Difference);
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = ram_card;
             let gpu = self.sys.gpu.clone();
             let (gpu_pct, gpu_temp, gpu_sub, gpu_tip) = match &gpu {
                 Some(g) => {
@@ -3882,12 +3966,14 @@ impl App {
             let gpu_error = self.sys.gpu_linux.error.clone();
             #[cfg(target_os = "linux")]
             let mut gpu_index = self.gpu_index;
+            let gpu_tip = if gpu_sub.is_empty() { gpu_tip } else {format!("{gpu_tip}\nVRAM {gpu_sub}")};
             let gpu_name = gpu.as_ref().map(|g| g.name.clone()).unwrap_or_default();
             Self::resource_card(ui, w, "GPU", gpu_pct, C_GPU, &self.hist_gpu, &gpu_tip, locale, |ui| {
                 Self::temp_label(ui, gpu_temp);
                 #[cfg(target_os = "linux")]
                 if cards.len() > 1 {
                     egui::ComboBox::from_id_salt("gpu-selection")
+                        .width(if w < 260.0 { (w - 86.0).max(70.0) } else { 150.0 })
                         .selected_text(RichText::new(&cards[gpu_index.min(cards.len() - 1)]).size(11.5))
                         .show_ui(ui, |ui| {
                             for (i, name) in cards.iter().enumerate() {
@@ -3902,7 +3988,9 @@ impl App {
                 #[cfg(not(target_os = "linux"))]
                 let many = false;
                 let sub = if many || gpu_name.is_empty() { gpu_sub.clone() } else if gpu_sub.is_empty() { gpu_name.clone() } else { format!("{gpu_sub} · {gpu_name}") };
-                ui.add(egui::Label::new(RichText::new(sub).color(MUTED).size(11.5)).truncate());
+                if !many || w >= 345.0 {
+                    ui.add(egui::Label::new(RichText::new(sub).color(MUTED).size(11.5)).truncate());
+                }
             });
             #[cfg(target_os = "linux")]
             if gpu_index != self.gpu_index {
@@ -3952,12 +4040,16 @@ impl App {
         tip: &str,
         locale: Locale,
         sub: impl FnOnce(&mut egui::Ui),
-    ) {
+    ) -> egui::Response {
         let inner_w = w - 2.0 * CARD_PAD;
+        let compact = cfg!(target_os = "linux") && ui.ctx().screen_rect().height() < 560.0;
         let r = egui::Frame::new()
             .fill(SURFACE)
             .corner_radius(CARD_R)
-            .inner_margin(egui::Margin::same(CARD_PAD as i8))
+            .inner_margin(egui::Margin::symmetric(
+                CARD_PAD as i8,
+                if compact { 4 } else { CARD_PAD as i8 },
+            ))
             .show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.set_width(inner_w);
@@ -3980,6 +4072,9 @@ impl App {
                             }
                         });
                     });
+                    if compact {
+                        return;
+                    }
                     sparkline(ui, Vec2::new(inner_w, SPARK_H), hist, color);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
@@ -3988,13 +4083,37 @@ impl App {
                     });
                 })
             });
-        r.response.on_hover_text(tip);
+        r.response.on_hover_text(tip)
     }
 
     fn ui_pressure_banner(&mut self, ui: &mut egui::Ui) {
         let snap = self.pressure_snap();
         let thieves = self.thieves();
-        let Some(text) = pressure::banner_for(&snap, &thieves, self.cfg.locale) else {
+        // The card and breakdown already cover swap. A swap-only banner used
+        // to send the user to an unrelated CPU sort. Keep the table anchored
+        // under the pointer even if a scan briefly triggers a contention alert.
+        if cfg!(target_os = "linux") && ui.ctx().screen_rect().height() < 520.0 {
+            self.pressure_height = 0.0;
+            return;
+        }
+        let show = !cfg!(target_os = "linux")
+            || snap.load_hot()
+            || snap.game_starved()
+            || !thieves.is_empty();
+        let hovering = self.hovering_table(ui.ctx());
+        let start_y = ui.cursor().top();
+        if hovering && self.pressure_height == 0.0 {
+            return;
+        }
+        let Some(text) = show
+            .then(|| pressure::banner_for(&snap, &thieves, self.cfg.locale))
+            .flatten()
+        else {
+            if hovering && self.pressure_height > 0.0 {
+                ui.add_space(self.pressure_height);
+            } else {
+                self.pressure_height = 0.0;
+            }
             return;
         };
         let go = ui
@@ -4016,12 +4135,13 @@ impl App {
                                     ui.set_width(text_w);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(text)
+                                            RichText::new(&text)
                                                 .size(12.5)
                                                 .color(Color32::from_rgb(255, 171, 145)),
                                         )
-                                        .wrap(),
-                                    );
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&text);
                                 },
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4055,6 +4175,7 @@ impl App {
             }
         }
         ui.add_space(8.0);
+        self.pressure_height = ui.cursor().top() - start_y;
     }
 
     /// Chips de categoria: filtram a tabela. Duplo clique isola uma.
@@ -4099,9 +4220,10 @@ impl App {
                 }
             }
             let disputa_on = self.sort == SortKey::Steal;
+            let hot = disputa_on || !self.table.derived().thieves.is_empty() || self.pressure_snap().load_hot();
             let disputa = egui::Button::new(
                 RichText::new(locale.text("● Disputa", "● Contention"))
-                    .color(if disputa_on { Color32::from_rgb(255, 150, 90) } else { MUTED })
+                    .color(if hot { Color32::from_rgb(255, 150, 90) } else { MUTED })
                     .size(12.0),
             )
             .fill(if disputa_on { Color32::from_rgb(255, 150, 90).gamma_multiply(0.14) } else { SURFACE })
@@ -4128,13 +4250,25 @@ impl App {
             // Chip das linhas que não são processo: interruptor de exibição, não filtro. A
             // memória do kernel continua no medidor e na conferência do rodapé.
             let b = self.breakdown();
-            if b.kernel_ok {
+            #[cfg(target_os = "linux")]
+            let compatible = self.cfg.mem_metric == MemMetric::Proportional;
+            #[cfg(not(target_os = "linux"))]
+            let compatible = true;
+            if !compatible {
+                #[cfg(target_os = "linux")]
+                if ui.small_button(locale.text("Usar PSS para somar", "Use PSS for totals")).clicked() {
+                    self.cfg.mem_metric = MemMetric::Proportional;
+                    self.table.set_metric(self.cfg.mem_metric);
+                    self.cfg_dirty = true;
+                }
+            } else if b.kernel_ok {
                 let on = self.cfg.show_kernel_rows;
                 let col = SysRow::PagedPool.color();
                 let sys_total = b.non_process();
                 let text = RichText::new(format!(
                     "{}  {}",
-                    locale.text("▣ Fora de processo", "▣ Not a process"),
+                    if cfg!(target_os = "linux") {locale.text("Fora do PSS", "Outside PSS")}
+                    else {locale.text("▣ Fora de processo", "▣ Not a process")},
                     fmt_bytes_short(sys_total, locale)
                 ))
                     .color(if on { col } else { MUTED })
@@ -4146,14 +4280,8 @@ impl App {
                 if ui
                     .add(btn)
                     .on_hover_text(locale.text(
-                        "Mostra ou esconde as três linhas de memória que não pertencem a processo \
-                         nenhum (pools do kernel e compartilhado/cache).\n\n\
-                         Esconder muda só a lista: o medidor do topo e a conferência do rodapé \
-                         continuam contando essa memória.",
-                        "Shows or hides the three memory rows that do not belong to a process \
-                         (kernel pools and shared/cache memory).\n\n\
-                         Hiding them changes only the list: the top meter and footer reconciliation \
-                         still include this memory.",
+                        "Mostra ou esconde as linhas de sistema na lista e na árvore. A composição da RAM permanece visível.",
+                        "Show or hide system rows in the list and tree. The RAM breakdown stays visible.",
                     ))
                     .clicked()
                 {
@@ -4313,8 +4441,8 @@ impl App {
         if ui
             .add(b)
             .on_hover_text(locale.text(
-                "Encerra o que ficou para trás: processo de agente que já saiu, script largado girando CPU sem ninguém esperar, emulador escondido. Abre uma lista para conferir antes.\nArquivos em RAM (/tmp) não somem matando processo: só apagando.",
-                "Ends what was left behind: processes from agents that already exited, abandoned scripts burning CPU, hidden emulators. Opens a list to review first.\nFiles in RAM (/tmp) don't go away by killing processes, only by deleting them.",
+                "Encerra o que ficou para trás: processo de agente que já saiu, script largado girando CPU sem ninguém esperar, emulador escondido. Abre uma lista para conferir antes.\nVeja em Arquivos quais pastas de /tmp ainda têm processos associados.",
+                "Ends what was left behind: processes from agents that already exited, abandoned scripts burning CPU, hidden emulators. Opens a list to review first.\nOpen Files to see which /tmp folders still have associated processes.",
             ))
             .clicked()
         {
@@ -4344,8 +4472,8 @@ impl App {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                 if rows.is_empty() {
                     ui.label(crate::kit::muted(locale.text(
-                        "Nada largado agora. Se a RAM continua alta, olhe as linhas de sistema na Árvore: arquivos em /tmp e zram não são processo.",
-                        "Nothing left behind right now. If RAM is still high, check the system rows in the Tree: /tmp files and zram are not processes.",
+                        "Nenhuma sobra detectada. Abra Arquivos ou zram na faixa de RAM para investigar o que mais ocupa memória.",
+                        "No leftovers detected. Open Files or zram in the RAM breakdown to investigate other memory usage.",
                     )));
                     return;
                 }
@@ -5029,6 +5157,10 @@ fn cmd_args(p: &ProcInfo, locale: Locale) -> String {
 }
 
 fn private_memory_text(p: &ProcInfo, locale: Locale) -> String {
+    #[cfg(target_os = "linux")]
+    if p.linux_memory.is_none() {
+        return format!("≈ {} (RSS − shared)", fmt_bytes(p.private_ws, locale));
+    }
     if metric_available(MemMetric::Private, p) {
         fmt_bytes(p.private_ws, locale)
     } else {
@@ -5081,7 +5213,21 @@ mod reading_tests {
 
     #[test]
     fn partial_memory_is_a_lower_bound_even_when_zero() {
-        assert_eq!(aggregate_memory_text(0, false, Locale::English), "≥ 0.0 MB");
-        assert_eq!(aggregate_memory_text(0, true, Locale::Portuguese), "0,0 MB");
+        assert_eq!(
+            aggregate_memory_text(0, false, Locale::English),
+            if cfg!(target_os = "linux") {
+                "≥ 0.0 MiB"
+            } else {
+                "≥ 0.0 MB"
+            }
+        );
+        assert_eq!(
+            aggregate_memory_text(0, true, Locale::Portuguese),
+            if cfg!(target_os = "linux") {
+                "0,0 MiB"
+            } else {
+                "0,0 MB"
+            }
+        );
     }
 }

@@ -18,11 +18,11 @@ use super::query::{metric_available, metric_of};
 pub(in crate::app) enum SysRow {
     PagedPool,
     NonPagedPool,
-    /// Linux: files stored in tmpfs (`/tmp`, `/dev/shm`), resident or compressed in zram.
+    /// Linux: resident shmem not already apportioned to processes.
     RamFiles,
-    /// Linux: portion of zram holding swapped-out process pages.
+    /// Linux: physical cost of all zram devices.
     ZramSwap,
-    /// Linux: unreclaimable slab, stacks, page tables, vmalloc.
+    /// Linux: unreclaimable slab, stacks, page tables and per-CPU data.
     LinuxKernel,
     SharedAndCache,
 }
@@ -35,20 +35,16 @@ impl SysRow {
                 locale.text("Kernel — pool não-paginado", "Kernel — non-paged pool")
             }
             SysRow::RamFiles => locale.text(
-                "Arquivos em RAM (/tmp, /dev/shm)",
-                "Files in RAM (/tmp, /dev/shm)",
+                "Arquivos em RAM e memória compartilhada",
+                "RAM files and shared memory",
             ),
-            SysRow::ZramSwap => locale.text(
-                "Swap comprimido de processos (zram)",
-                "Compressed process swap (zram)",
-            ),
-            SysRow::LinuxKernel => locale.text(
-                "Kernel (slab, pilhas, tabelas de página)",
-                "Kernel (slab, stacks, page tables)",
-            ),
+            SysRow::ZramSwap => {
+                locale.text("Memória comprimida (zram)", "Compressed memory (zram)")
+            }
+            SysRow::LinuxKernel => locale.text("Kernel do Linux", "Linux kernel"),
             SysRow::SharedAndCache if cfg!(target_os = "linux") => locale.text(
-                "Bibliotecas compartilhadas, cache preso e drivers",
-                "Shared libraries, pinned cache, and drivers",
+                "Diferença para o total do Linux",
+                "Difference from Linux total",
             ),
             SysRow::SharedAndCache => locale.text(
                 "Compartilhado, cache e tabelas",
@@ -80,56 +76,20 @@ impl SysRow {
                 ),
             ),
             SysRow::RamFiles => locale.text(
-                concat!(
-                    "Arquivos guardados em tmpfs. No Omarchy o /tmp é RAM: tudo que agentes, ",
-                    "builds e testes deixam lá ocupa memória até alguém apagar.\n\n",
-                    "Quando a RAM aperta, esses arquivos vão para o zram (swap comprimido na ",
-                    "própria RAM) e continuam custando memória, só que sem aparecer em processo ",
-                    "nenhum. Esta linha soma a parte residente e a parte que está no zram.\n\n",
-                    "Para liberar: apagar os arquivos. Matar processo não devolve nada aqui."
-                ),
-                concat!(
-                    "Files stored in tmpfs. On Omarchy /tmp is RAM: whatever agents, builds and tests leave there uses memory until someone deletes it.\n\n",
-                    "Under pressure these files move to zram (compressed swap inside RAM) and keep costing memory without showing up in any process. This row adds the resident part and the part in zram.\n\n",
-                    "To free it, delete the files. Killing processes returns nothing here."
-                ),
+                "Inclui arquivos em tmpfs, memfd e outros blocos de memória compartilhada residentes. O RamDog desconta a parcela já atribuída aos processos (Pss_Shmem). Expanda para investigar as pastas.",
+                "Includes resident tmpfs files, memfd and other shared memory. RamDog subtracts the part already included in process PSS (Pss_Shmem). Expand to inspect folders.",
             ),
             SysRow::ZramSwap => locale.text(
-                concat!(
-                    "Páginas de processos que o kernel tirou da RAM e comprimiu no zram. ",
-                    "Elas não entram na coluna RAM do processo (que é só o residente), mas o zram ",
-                    "que as guarda ocupa RAM de verdade.\n\n",
-                    "Rateado pelo swap de cada processo; o detalhe por processo está no inspetor."
-                ),
-                concat!(
-                    "Process pages the kernel moved out of RAM and compressed in zram. They are not in the process RAM column (resident only), but the zram holding them uses real RAM.\n\n",
-                    "Split by each process's swap; per-process detail is in the inspector."
-                ),
+                "RAM física usada pelo zram, medida pelo Linux. Os dados podem vir de processos e de arquivos em tmpfs. O tamanho original do swap não entra de novo na conta.",
+                "Physical RAM used by zram, measured by Linux. Data may come from processes or tmpfs files. The original swap size is not added again.",
             ),
             SysRow::LinuxKernel => locale.text(
-                concat!(
-                    "Memória do kernel que não volta sozinha: slab não-recuperável, pilhas de ",
-                    "thread, tabelas de página, percpu e vmalloc (inclui parte do driver de GPU).\n\n",
-                    "Não pertence a processo nenhum. Acima de ~3 GB vale desconfiar de vazamento."
-                ),
-                concat!(
-                    "Kernel memory that is not reclaimed on its own: unreclaimable slab, thread stacks, page tables, percpu and vmalloc (includes part of the GPU driver).\n\n",
-                    "It belongs to no process. Above ~3 GB, suspect a leak."
-                ),
+                "Slab não recuperável, pilhas do kernel, tabelas de páginas e dados por CPU. O cache recuperável fica fora desta parcela.",
+                "Unreclaimable slab, kernel stacks, page tables and per-CPU data. This excludes reclaimable cache.",
             ),
             SysRow::SharedAndCache if cfg!(target_os = "linux") => locale.text(
-                concat!(
-                    "O que sobra do \"em uso\" depois de descontar a memória privada dos ",
-                    "processos, os arquivos em RAM, o zram e o kernel.\n\n",
-                    "É sobretudo biblioteca compartilhada residente (contada uma vez só aqui), ",
-                    "cache de arquivo que o kernel não considera liberável e memória de driver.\n\n",
-                    "Calculado por diferença: é um resto, não uma medição direta."
-                ),
-                concat!(
-                    "What remains of \"in use\" after subtracting private process memory, files in RAM, zram and the kernel.\n\n",
-                    "Mostly resident shared libraries (counted once here), file cache the kernel does not consider reclaimable, and driver memory.\n\n",
-                    "Calculated by difference: a remainder, not a direct measurement."
-                ),
+                "Diferença entre o uso global (MemTotal − MemAvailable) e as parcelas acima. Inclui efeitos de cache recuperável, leituras indisponíveis e amostras feitas em momentos diferentes.",
+                "Difference between global usage (MemTotal − MemAvailable) and the other components. Includes effects of reclaimable cache, missing readings and sampling at different times.",
             ),
             SysRow::SharedAndCache => locale.text(
                 concat!(
@@ -161,11 +121,20 @@ impl SysRow {
     }
 }
 
-/// Partition of physical "in use" memory on private-memory basis so parts sum to `used`.
+/// Reconcile with physical usage. Linux uses the same PSS as the default table.
+/// On Windows the non-overlapping process basis remains private working sets.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(in crate::app) struct MemBreakdown {
     pub used: u64,
-    pub private: u64,
+    pub processes: u64,
+    #[cfg(target_os = "linux")]
+    pub pss_shmem: u64,
+    #[cfg(target_os = "linux")]
+    pub pending: usize,
+    #[cfg(target_os = "linux")]
+    pub unread: usize,
+    #[cfg(target_os = "linux")]
+    pub unsplit_pss: u64,
     pub paged_pool: u64,
     pub nonpaged_pool: u64,
     pub ram_files: u64,
@@ -194,13 +163,31 @@ impl MemBreakdown {
     pub(in crate::app) fn measured(&self) -> u64 {
         self.parts()
             .iter()
-            .fold(self.private, |acc, (_, b)| acc.saturating_add(*b))
+            .fold(self.processes, |acc, (_, b)| acc.saturating_add(*b))
+    }
+
+    /// A negative adjustment is possible when Linux counts mapped pages as
+    /// available, or a process shrinks between smaps and meminfo reads.
+    pub(in crate::app) fn difference(&self) -> i128 {
+        self.used as i128 - self.measured() as i128
     }
 
     pub(in crate::app) fn non_process(&self) -> u64 {
-        self.parts()
-            .iter()
-            .fold(self.shared_and_cache, |acc, (_, b)| acc.saturating_add(*b))
+        self.used.saturating_sub(self.processes)
+    }
+
+    pub(in crate::app) fn system_bytes(&self, kind: SysRow) -> u64 {
+        match kind {
+            SysRow::RamFiles => self.ram_files,
+            SysRow::ZramSwap => self.zram_swap,
+            SysRow::LinuxKernel => self.linux_kernel,
+            SysRow::PagedPool => self.paged_pool,
+            SysRow::NonPagedPool => self.nonpaged_pool,
+            SysRow::SharedAndCache if cfg!(target_os = "linux") => {
+                self.difference().unsigned_abs() as u64
+            }
+            SysRow::SharedAndCache => self.shared_and_cache,
+        }
     }
 }
 
@@ -452,7 +439,14 @@ pub(super) fn calculate_breakdown(
     kernel: &KernelMem,
 ) -> MemBreakdown {
     let used = mem.used_phys();
-    let private: u64 = procs.iter().map(|p| p.private_ws).sum();
+    #[cfg(target_os = "linux")]
+    let processes = procs
+        .iter()
+        .filter_map(|p| p.linux_memory)
+        .map(|m| m.pss)
+        .sum();
+    #[cfg(not(target_os = "linux"))]
+    let processes = procs.iter().map(|p| p.private_ws).sum();
     let (paged, nonpaged) = if kernel.ok {
         (kernel.paged_pool, kernel.nonpaged_pool)
     } else {
@@ -460,7 +454,7 @@ pub(super) fn calculate_breakdown(
     };
     let mut b = MemBreakdown {
         used,
-        private,
+        processes,
         paged_pool: paged,
         nonpaged_pool: nonpaged,
         kernel_ok: kernel.ok,
@@ -469,14 +463,25 @@ pub(super) fn calculate_breakdown(
     #[cfg(target_os = "linux")]
     if kernel.ok {
         let l = &kernel.linux;
-        let proc_swap: u64 = procs.iter().map(|p| p.swap).sum();
-        let swap = l.swap_used.max(l.zram_orig).max(1);
-        let zram_procs = (l.zram_used as u128 * proc_swap.min(swap) as u128 / swap as u128) as u64;
-        b.zram_swap = zram_procs;
+        b.pending = procs.iter().filter(|p| p.linux_pss_pending).count();
+        b.unread = procs
+            .iter()
+            .filter(|p| p.working_set > 0 && p.linux_memory.is_none())
+            .count();
+        for m in procs.iter().filter_map(|p| p.linux_memory) {
+            if let Some(mapped) = m.shmem {
+                b.pss_shmem += mapped;
+            } else {
+                // Without a per-type split only the lower bound is safe to attribute.
+                b.unsplit_pss += m.pss;
+            }
+        }
         b.ram_files = l
             .shmem
-            .saturating_add(l.zram_used.saturating_sub(zram_procs));
-        b.linux_kernel = l.kernel;
+            .saturating_sub(b.pss_shmem)
+            .saturating_sub(b.unsplit_pss);
+        b.zram_swap = l.zram_used;
+        b.linux_kernel = l.kernel_bytes();
     }
     b.shared_and_cache = used.saturating_sub(b.measured());
     b
@@ -491,7 +496,6 @@ pub(super) fn calculate_pressure_snap(
     load1: Option<f32>,
     gpu_pct: Option<f32>,
     ncpu: usize,
-    ram_files: u64,
 ) -> pressure::Snapshot {
     let _ = kernel;
     pressure::Snapshot {
@@ -505,8 +509,8 @@ pub(super) fn calculate_pressure_snap(
             .any(|p| cats.get(&p.pid).copied().unwrap_or(Category::Other) == Category::Games),
         #[cfg(target_os = "linux")]
         zram_used: kernel.linux.zram_used,
-        ram_files,
-        ..Default::default()
+        #[cfg(not(target_os = "linux"))]
+        zram_used: 0,
     }
 }
 
@@ -581,25 +585,25 @@ pub(super) fn calculate_cat_totals(
 #[cfg(target_os = "linux")]
 pub(super) fn calculate_linux_memory_summary(procs: &[ProcInfo], locale: Locale) -> String {
     let measured: Vec<_> = procs.iter().filter_map(|p| p.linux_memory).collect();
-    let uss: u64 = measured.iter().map(|m| m.0).sum();
-    let pss: u64 = measured.iter().map(|m| m.1).sum();
-    if locale == Locale::Portuguese {
-        format!(
-            "Processos: {} de RAM · {} privados · leitura de {}/{} processos.\nRAM divide a memória compartilhada; privado conta apenas páginas exclusivas. Leituras ausentes não entram nas somas. A RAM global também inclui o kernel e outras alocações.",
-            fmt_gb(pss, locale),
-            fmt_gb(uss, locale),
-            measured.len(),
-            procs.len()
-        )
-    } else {
-        format!(
-            "Processes: {} RAM · {} private · readings for {}/{} processes.\nRAM splits shared memory; private counts exclusive pages only. Missing readings are excluded from sums. Global RAM also includes the kernel and other allocations.",
-            fmt_gb(pss, locale),
-            fmt_gb(uss, locale),
-            measured.len(),
-            procs.len()
-        )
-    }
+    let uss: u64 = measured.iter().map(|m| m.uss).sum();
+    let pss: u64 = measured.iter().map(|m| m.pss).sum();
+    let unread = procs
+        .iter()
+        .filter(|p| p.working_set > 0 && p.linux_memory.is_none())
+        .count();
+    let total = measured.len() + unread;
+    let template = locale.text("PIDs com leitura", "PIDs measured");
+    let details = locale.text(
+        "PSS divide as páginas compartilhadas entre os processos. USS conta as páginas exclusivas. Os totais ignoram PIDs sem leitura. A contagem exclui tarefas sem RAM residente nem medição.",
+        "PSS splits shared pages across processes. USS counts exclusive pages. Missing readings are excluded from the totals. The count excludes tasks with neither resident RAM nor readings."
+    );
+    format!(
+        "PSS {} · USS {} · {}/{} {template}\n{details}",
+        fmt_gb(pss, locale),
+        fmt_gb(uss, locale),
+        measured.len(),
+        total
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -652,62 +656,18 @@ pub(super) fn calculate_largest_now(
     top
 }
 
-pub(super) fn sys_row_tip(
-    kind: SysRow,
-    procs: &[ProcInfo],
-    kernel: &KernelMem,
-    locale: Locale,
-) -> String {
-    let _ = (procs, kernel);
+pub(super) fn sys_row_tip(kind: SysRow, kernel: &KernelMem, locale: Locale) -> String {
+    let _ = kernel;
+    #[allow(unused_mut)]
     let mut tip = kind.tip_for(locale).to_string();
     #[cfg(target_os = "linux")]
-    {
-        let l = &kernel.linux;
-        match kind {
-            SysRow::RamFiles => {
-                if !l.tmpfs.is_empty() {
-                    tip.push_str(locale.text("\n\nOcupado por tmpfs:", "\n\nUsed per tmpfs:"));
-                    for (dir, bytes) in l.tmpfs.iter().filter(|(_, b)| *b > 0) {
-                        tip.push_str(&format!("\n{dir}  {}", fmt_bytes_short(*bytes, locale)));
-                    }
-                }
-                if !l.tmp_top.is_empty() {
-                    tip.push_str(
-                        locale.text("\n\nPastas que mais pesam:", "\n\nHeaviest folders:"),
-                    );
-                    for (dir, bytes) in &l.tmp_top {
-                        tip.push_str(&format!("\n{}  {dir}", fmt_bytes_short(*bytes, locale)));
-                    }
-                }
-            }
-            SysRow::ZramSwap => {
-                if l.zram_orig > 0 {
-                    tip.push_str(&format!(
-                        "\n\n{} {} {} {}.",
-                        locale.text("O zram guarda", "zram holds"),
-                        fmt_bytes_short(l.zram_orig, locale),
-                        locale.text("descomprimidos em", "uncompressed in"),
-                        fmt_bytes_short(l.zram_used, locale)
-                    ));
-                }
-                let mut top: Vec<&ProcInfo> = procs.iter().filter(|p| p.swap > 0).collect();
-                top.sort_by_key(|p| std::cmp::Reverse(p.swap));
-                if !top.is_empty() {
-                    tip.push_str(locale.text(
-                        "\n\nProcessos com mais swap:",
-                        "\n\nProcesses with the most swap:",
-                    ));
-                    for p in top.into_iter().take(8) {
-                        tip.push_str(&format!(
-                            "\n{}  {} (PID {})",
-                            fmt_bytes_short(p.swap, locale),
-                            identity::of(p).label,
-                            p.pid
-                        ));
-                    }
-                }
-            }
-            _ => {}
+    if kind == SysRow::RamFiles {
+        for (dir, bytes) in kernel.linux.tmpfs.iter().filter(|(_, b)| *b > 0) {
+            tip.push_str(&format!(
+                "\n{dir}  {} {}",
+                fmt_bytes_short(*bytes, locale),
+                locale.text("alocados", "allocated")
+            ));
         }
     }
     tip

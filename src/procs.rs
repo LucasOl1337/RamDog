@@ -204,6 +204,20 @@ pub(crate) fn unit_label(unit: &str) -> Option<String> {
     })
 }
 
+/// Valores residentes e proporcionais da mesma leitura de smaps_rollup.
+/// Os kernels antigos podem omitir a separação por tipo de página.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinuxProcessMemory {
+    pub uss: u64,
+    pub pss: u64,
+    pub anon: Option<u64>,
+    pub file: Option<u64>,
+    pub shmem: Option<u64>,
+    pub swap: u64,
+    pub swap_pss: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProcInfo {
     pub pid: u32,
@@ -216,10 +230,10 @@ pub struct ProcInfo {
     pub exe_path: String,
     pub cmdline: String,
     #[cfg(target_os = "linux")]
-    pub linux_memory: Option<(u64, u64)>, // USS, PSS; None = unavailable
-    /// Páginas deste processo que estão no swap (no Omarchy, zram: comprimidas na RAM).
+    pub linux_memory: Option<LinuxProcessMemory>,
+    /// Still waiting for the first attempt within the per-sample read budget.
     #[cfg(target_os = "linux")]
-    pub swap: u64,
+    pub linux_pss_pending: bool,
     /// CPU acumulada na vida inteira do processo (user + sys), em segundos.
     pub cpu_secs: f64,
     pub private_ws: u64,
@@ -276,7 +290,7 @@ impl Default for ProcInfo {
             #[cfg(target_os = "linux")]
             linux_memory: None,
             #[cfg(target_os = "linux")]
-            swap: 0,
+            linux_pss_pending: false,
             cpu_secs: 0.0,
             private_ws: 0,
             working_set: 0,
@@ -377,30 +391,29 @@ pub struct KernelMem {
     pub linux: LinuxMem,
 }
 
-/// No Linux o buraco entre "em uso" e a soma dos processos tem nome: arquivos guardados
-/// em tmpfs (`/tmp` é RAM no Omarchy), o zram que guarda o swap comprimido e o kernel.
-///
-/// O caso que motivou: topo em 33 GB, árvore somando 11 GB. Eram 15 GB de arquivos no
-/// `/tmp` que foram parar no zram, e o zram ocupando 16 GB de RAM sem aparecer em lista
-/// nenhuma, porque não pertence a processo nenhum.
+/// Contadores globais do Linux. Shmem pode estar parcialmente no PSS dos processos.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Default)]
 pub struct LinuxMem {
-    /// `Shmem` residente: tmpfs, `/dev/shm`, memfd. O que já foi pro swap está no zram.
     pub shmem: u64,
-    /// RAM que os dispositivos zram ocupam de verdade (`mem_used_total` do `mm_stat`).
+    pub anon: Option<u64>,
+    /// RAM física de todos os dispositivos zram, incluindo o custo do alocador.
     pub zram_used: u64,
-    /// Dados guardados no zram antes da compressão (`orig_data_size`).
+    /// Dados no zram antes da compressão. Não somar à RAM física.
     pub zram_orig: u64,
-    /// Swap em uso no total (zram + disco), para repartir o zram entre processos e arquivos.
-    pub swap_used: u64,
-    /// Kernel que não volta sozinho: slab não-recuperável, pilhas, tabelas de página,
-    /// percpu e vmalloc.
-    pub kernel: u64,
-    /// tmpfs graváveis pelo usuário com o que ocupam: (`/tmp`, bytes).
+    pub slab: u64,
+    pub stacks: u64,
+    pub page_tables: u64,
+    pub percpu: u64,
+    /// Blocos alocados por montagem tmpfs, inclusive páginas fora da RAM.
     pub tmpfs: Vec<(String, u64)>,
-    /// Maiores pastas dentro dos tmpfs, descendo enquanto uma filha domina a mãe.
-    pub tmp_top: Vec<(String, u64)>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxMem {
+    pub fn kernel_bytes(&self) -> u64 {
+        self.slab + self.stacks + self.page_tables + self.percpu
+    }
 }
 
 #[cfg(windows)]
@@ -420,13 +433,14 @@ pub fn kernel_mem() -> KernelMem {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub fn kernel_mem() -> KernelMem {
-    let linux = procs_unix::linux_mem();
-    KernelMem {
-        ok: linux.is_some(),
-        linux: linux.unwrap_or_default(),
-        ..Default::default()
+pub fn memory_snapshot() -> (MemStatus, KernelMem) {
+    #[cfg(target_os = "linux")]
+    {
+        procs_unix::memory_snapshot()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (mem_status(), kernel_mem())
     }
 }
 

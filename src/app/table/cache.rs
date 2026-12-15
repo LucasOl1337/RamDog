@@ -4,9 +4,10 @@
 //! filtered-out processes and updating live numbers. Leaving hover applies the deferred
 //! order once.
 
-use std::collections::HashSet;
+use crate::categories::Category;
+use std::collections::{HashMap, HashSet};
 
-use super::Row;
+use super::{MemBreakdown, Row};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowCacheAction {
@@ -89,6 +90,8 @@ impl RowCache {
         &mut self,
         keep: &HashSet<u32>,
         shown_count: usize,
+        breakdown: MemBreakdown,
+        categories: &HashMap<Category, (u64, usize)>,
         group_pids: impl Fn(usize) -> Option<&'a [u32]>,
     ) {
         let rows = self.rows.take().expect("reconcile requires cached rows");
@@ -118,6 +121,23 @@ impl RowCache {
                         Some(pids) if pids.len() > 1 => vec![Row::AppHeader { gi }],
                         _ => Vec::new(),
                     },
+                    Row::CatHeader { cat, collapsed, .. } => {
+                        let (total, count) = categories.get(&cat).copied().unwrap_or_default();
+                        if count == 0 {
+                            Vec::new()
+                        } else {
+                            vec![Row::CatHeader {
+                                cat,
+                                collapsed,
+                                total,
+                                count,
+                            }]
+                        }
+                    }
+                    Row::System { kind, .. } => vec![Row::System {
+                        kind,
+                        bytes: breakdown.system_bytes(kind),
+                    }],
                     other => vec![other],
                 })
                 .collect(),
