@@ -4,6 +4,10 @@ As mudanças são registradas por versão. As notas descrevem funcionalidades di
 
 ## [Não lançado]
 
+### Corrigido
+
+- No painel da barra do Omarchy, a RAM de apps com muitos processos aparecia inflada: só os 48 maiores processos eram medidos por PSS e os demais somavam a memória compartilhada uma vez cada. Com 200 processos do Chrome, cerca de 7 GB viravam 18 GB. Agora todos usam PSS, medido aos poucos e guardado por processo; quem ainda não foi medido conta só a memória exclusiva.
+
 ## [0.16.0] - 2026-10-16
 
 Abas reorganizadas por ferramenta, modos da máquina no cabeçalho, Quem esquenta, Matar sobras e a RAM que não é de processo.

@@ -6,10 +6,11 @@
 //! - Direct `/proc/stat`, `/proc/meminfo`, `/proc/diskstats`, `/proc/net/dev`, `/proc/loadavg`
 //!   reads without heavy full-system refresh allocations.
 //! - One-time `/sys/class/hwmon` path discovery cached across ticks.
-//! - Fast `/proc/<pid>/stat` scan with selective `smaps_rollup` PSS refinement on top RSS
-//!   candidates, emitted every 2nd tick so the popup stays snappy while answering who uses CPU/RAM.
+//! - Fast `/proc/<pid>/stat` scan every 2nd tick. RAM is PSS: `smaps_rollup` reads are cached per
+//!   process and refreshed within a small time budget. A process not measured yet counts only its
+//!   private memory, so shared pages are never added once per process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{self, BufWriter, Write};
@@ -863,13 +864,76 @@ struct TopScanner {
     ncpu: u32,
     cached_ram: Vec<TopApp>,
     cached_cpu: Vec<TopApp>,
+    pss: HashMap<ProcKey, PssRead>,
+}
+
+/// Time spent on `smaps_rollup` per refresh. Reading every process takes over a second on a
+/// machine with hundreds of browser processes.
+const PSS_BUDGET: Duration = Duration::from_millis(60);
+/// A measurement younger than this is not repeated.
+const PSS_MAX_AGE: Duration = Duration::from_secs(3);
+/// Processes of other users stay unreadable, so they are retried rarely.
+const PSS_RETRY: Duration = Duration::from_secs(30);
+
+/// PID and start time: a reused PID never inherits the old measurement.
+type ProcKey = (u32, u64);
+
+#[derive(Clone, Copy)]
+struct PssRead {
+    at: Instant,
+    /// RSS when PSS was read, used to follow growth between measurements.
+    rss: u64,
+    pss: Option<u64>,
+}
+
+struct ProcStat {
+    comm: String,
+    ticks: u64,
+    start: u64,
+    rss_bytes: u64,
 }
 
 struct RawProc {
-    pid: u32,
+    key: ProcKey,
     group: String,
     cpu_pct: f32,
     rss_bytes: u64,
+}
+
+/// Processes to measure now: never measured first (largest RSS first), then the measurements
+/// that are oldest in proportion to their size.
+fn pss_queue(
+    procs: impl Iterator<Item = (ProcKey, u64)>,
+    reads: &HashMap<ProcKey, PssRead>,
+    now: Instant,
+) -> Vec<(ProcKey, u64)> {
+    let mut due: Vec<(bool, u128, ProcKey, u64)> = procs
+        .filter_map(|(key, rss)| match reads.get(&key) {
+            None => Some((true, rss as u128, key, rss)),
+            Some(read) => {
+                let age = now.saturating_duration_since(read.at);
+                let wait = if read.pss.is_some() {
+                    PSS_MAX_AGE
+                } else {
+                    PSS_RETRY
+                };
+                (age >= wait).then(|| (false, age.as_millis() * rss as u128, key, rss))
+            }
+        })
+        .collect();
+    due.sort_unstable_by(|a, b| b.cmp(a));
+    due.into_iter().map(|(_, _, key, rss)| (key, rss)).collect()
+}
+
+/// PSS scaled by how much RSS changed since the measurement. `None` when never measured.
+fn pss_estimate(read: Option<&PssRead>, rss_now: u64) -> Option<u64> {
+    let read = read?;
+    let pss = read.pss?;
+    if read.rss == 0 {
+        return Some(pss.min(rss_now));
+    }
+    let scaled = pss as u128 * rss_now as u128 / read.rss as u128;
+    Some(scaled.min(rss_now as u128) as u64)
 }
 
 impl TopScanner {
@@ -882,6 +946,7 @@ impl TopScanner {
             ncpu: ncpu.max(1),
             cached_ram: Vec::new(),
             cached_cpu: Vec::new(),
+            pss: HashMap::new(),
         };
         s.prime();
         s
@@ -895,8 +960,8 @@ impl TopScanner {
             let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
                 continue;
             };
-            if let Some((_, ticks, _)) = read_proc_stat(pid, self.page_size) {
-                self.prev_ticks.insert(pid, ticks);
+            if let Some(stat) = read_proc_stat(pid, self.page_size) {
+                self.prev_ticks.insert(pid, stat.ticks);
             }
         }
     }
@@ -913,7 +978,13 @@ impl TopScanner {
             let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
                 continue;
             };
-            let Some((comm, ticks, rss_bytes)) = read_proc_stat(pid, self.page_size) else {
+            let Some(ProcStat {
+                comm,
+                ticks,
+                start,
+                rss_bytes,
+            }) = read_proc_stat(pid, self.page_size)
+            else {
                 continue;
             };
             if rss_bytes == 0 {
@@ -931,7 +1002,7 @@ impl TopScanner {
             };
             next_ticks.insert(pid, ticks);
             raw_procs.push(RawProc {
-                pid,
+                key: (pid, start),
                 group: normalize_group(&comm),
                 cpu_pct,
                 rss_bytes,
@@ -940,11 +1011,20 @@ impl TopScanner {
         self.prev_ticks = next_ticks;
         self.prev_total_cpu = cur_total_cpu;
 
-        // Refine RAM with real PSS (RamDog signature) for the top 48 RSS processes only (~1.5 ms)
-        raw_procs.sort_unstable_by(|a, b| b.rss_bytes.cmp(&a.rss_bytes));
-        for p in raw_procs.iter_mut().take(48) {
-            if let Some(pss) = read_pss_bytes(p.pid) {
-                p.rss_bytes = pss;
+        let live: HashSet<ProcKey> = raw_procs.iter().map(|p| p.key).collect();
+        self.pss.retain(|key, _| live.contains(key));
+        let started = Instant::now();
+        let queue = pss_queue(
+            raw_procs.iter().map(|p| (p.key, p.rss_bytes)),
+            &self.pss,
+            started,
+        );
+        for (key, rss) in queue {
+            let pss = read_pss_bytes(key.0);
+            let at = Instant::now();
+            self.pss.insert(key, PssRead { at, rss, pss });
+            if at.duration_since(started) >= PSS_BUDGET {
+                break;
             }
         }
 
@@ -952,7 +1032,9 @@ impl TopScanner {
         for p in raw_procs {
             let e = groups.entry(p.group).or_insert((0.0, 0, 0));
             e.0 += p.cpu_pct;
-            e.1 = e.1.saturating_add(p.rss_bytes);
+            let ram = pss_estimate(self.pss.get(&p.key), p.rss_bytes)
+                .unwrap_or_else(|| read_private_bytes(p.key.0, self.page_size));
+            e.1 = e.1.saturating_add(ram);
             e.2 += 1;
         }
 
@@ -988,8 +1070,14 @@ impl TopScanner {
     }
 }
 
-fn read_proc_stat(pid: u32, page_size: u64) -> Option<(String, u64, u64)> {
-    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+fn read_proc_stat(pid: u32, page_size: u64) -> Option<ProcStat> {
+    parse_proc_stat(
+        &fs::read_to_string(format!("/proc/{pid}/stat")).ok()?,
+        page_size,
+    )
+}
+
+fn parse_proc_stat(text: &str, page_size: u64) -> Option<ProcStat> {
     let open = text.find('(')?;
     let close = text.rfind(')')?;
     if close <= open + 1 {
@@ -999,15 +1087,33 @@ fn read_proc_stat(pid: u32, page_size: u64) -> Option<(String, u64, u64)> {
     let rest = text.get(close + 2..)?;
     let mut it = rest.split_whitespace();
     // Fields after ')': index 0 is state (field 3).
-    // utime = field 14 -> idx 11; stime = field 15 -> idx 12; rss = field 24 -> idx 21.
+    // utime = field 14 -> idx 11; stime = field 15 -> idx 12;
+    // starttime = field 22 -> idx 19; rss = field 24 -> idx 21.
     let utime = it.nth(11)?.parse::<u64>().ok()?;
     let stime = it.next()?.parse::<u64>().ok()?;
-    let rss_pages = it.nth(8)?.parse::<u64>().ok()?;
-    Some((
+    let start = it.nth(6)?.parse::<u64>().ok()?;
+    let rss_pages = it.nth(1)?.parse::<u64>().ok()?;
+    Some(ProcStat {
         comm,
-        utime.saturating_add(stime),
-        rss_pages.saturating_mul(page_size),
-    ))
+        ticks: utime.saturating_add(stime),
+        start,
+        rss_bytes: rss_pages.saturating_mul(page_size),
+    })
+}
+
+/// Private resident memory from `statm`, for processes without a PSS reading.
+fn read_private_bytes(pid: u32, page_size: u64) -> u64 {
+    fs::read_to_string(format!("/proc/{pid}/statm"))
+        .ok()
+        .and_then(|text| parse_private_bytes(&text, page_size))
+        .unwrap_or(0)
+}
+
+fn parse_private_bytes(text: &str, page_size: u64) -> Option<u64> {
+    let mut it = text.split_whitespace();
+    let resident = it.nth(1)?.parse::<u64>().ok()?;
+    let shared = it.next()?.parse::<u64>().ok()?;
+    Some(resident.saturating_sub(shared).saturating_mul(page_size))
 }
 
 fn read_pss_bytes(pid: u32) -> Option<u64> {
@@ -1273,5 +1379,80 @@ mod tests {
         assert!(!NetState::is_physical_iface("tailscale0"));
         assert!(!NetState::is_physical_iface("docker0"));
         assert!(!NetState::is_physical_iface("veth1234"));
+    }
+
+    #[test]
+    fn proc_stat_reads_start_time_and_rss_after_a_name_with_parens() {
+        let text = "42 (a) b) S 1 2 3 4 5 6 7 8 9 10 70 30 0 0 20 0 1 0 5555 999 25 0";
+        let stat = parse_proc_stat(text, 4096).unwrap();
+        assert_eq!(stat.comm, "a) b");
+        assert_eq!(stat.ticks, 100);
+        assert_eq!(stat.start, 5555);
+        assert_eq!(stat.rss_bytes, 25 * 4096);
+    }
+
+    #[test]
+    fn unmeasured_process_counts_private_memory_only() {
+        assert_eq!(
+            parse_private_bytes("9000 100 80 1 0 50 0\n", 4096),
+            Some(20 * 4096)
+        );
+        assert_eq!(parse_private_bytes("9000 100", 4096), None);
+    }
+
+    #[test]
+    fn pss_follows_rss_and_never_exceeds_it() {
+        let read = |pss| PssRead {
+            at: Instant::now(),
+            rss: 100,
+            pss,
+        };
+        assert_eq!(pss_estimate(Some(&read(Some(40))), 200), Some(80));
+        assert_eq!(pss_estimate(Some(&read(Some(40))), 50), Some(20));
+        assert_eq!(pss_estimate(Some(&read(Some(120))), 100), Some(100));
+        assert_eq!(pss_estimate(Some(&read(None)), 100), None);
+        assert_eq!(pss_estimate(None, 100), None);
+    }
+
+    #[test]
+    fn pss_queue_reaches_every_process() {
+        let start = Instant::now();
+        let procs: Vec<(ProcKey, u64)> = (0..200u32).map(|i| ((i, 1), 1000 - i as u64)).collect();
+        let mut reads = HashMap::new();
+        // Four measurements per refresh, one refresh every 1.5 s.
+        for step in 0..50u64 {
+            let now = start + Duration::from_millis(step * 1500);
+            for (key, rss) in pss_queue(procs.iter().copied(), &reads, now)
+                .into_iter()
+                .take(4)
+            {
+                reads.insert(
+                    key,
+                    PssRead {
+                        at: now,
+                        rss,
+                        pss: Some(1),
+                    },
+                );
+            }
+        }
+        assert_eq!(reads.len(), procs.len());
+    }
+
+    #[test]
+    fn pss_queue_skips_fresh_and_unreadable_and_ignores_reused_pids() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(5);
+        let read = |at, pss| PssRead { at, rss: 10, pss };
+        let reads = HashMap::from([
+            ((1, 1), read(now, Some(5))),
+            ((2, 1), read(start, Some(5))),
+            ((3, 1), read(start, None)),
+        ]);
+        let procs = [((1, 1), 10), ((2, 1), 10), ((3, 1), 10), ((2, 9), 10)];
+        assert_eq!(
+            pss_queue(procs.into_iter(), &reads, now),
+            vec![((2, 9), 10), ((2, 1), 10)]
+        );
     }
 }
