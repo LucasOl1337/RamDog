@@ -148,6 +148,9 @@ fn handle_cli(args: &[String]) -> bool {
         }
         "explain" | "--explain" => {
             let mut sampler = procs::Sampler::new();
+            // CPU é a diferença entre duas leituras; com uma só, todo processo sairia com 0%.
+            let _ = sampler.sample();
+            std::thread::sleep(std::time::Duration::from_millis(1000));
             let processes = sampler.sample();
             let mem = procs::mem_status();
             let req = ai_explain::build_request(
