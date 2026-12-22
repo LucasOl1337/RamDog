@@ -117,9 +117,17 @@ Keys: type to search, ↑/↓ to pick, Enter to show the app, Delete to close, S
 
 Other Linux desktops get everything except Screens, which needs Hyprland. Details, dependencies and limits are in the [Linux guide](linux/README.md).
 
+### Bar and terminal
+
+- `ramdog --bar-stream [--interval-ms 750]` prints one JSON line per update with CPU, RAM, GPU, disk, network, fans and the top apps, ready for a bar widget. `--bar-once` prints a single line. Linux only.
+- `ramdog explain` describes the heaviest processes in plain language and says what is safe to close. F2 does the same in the app.
+- `ramdog about` shows the version. Add `--json` to any of the last two for scripts.
+
+**What `explain` sends.** Only when you ask: the names of up to 12 programs with their RAM, CPU and process count, total RAM and usage, the language and the RamDog version, to `ia.symbiose.si`. Command lines, paths and window titles are never read for this. Offline or over the daily limit, RamDog answers with its built-in rules. `RAMDOG_AI_URL` points it to your own server.
+
 ## A tour
 
-The sidebar has three ways to look at your processes and, below them, up to four **tools**. Tools with more than one page show them as tabs at the top. A tool your system can't run is not in the sidebar at all, and the bottom of the sidebar tells you which build you are on (`v0.16.0 · Linux · Omarchy`).
+The sidebar has three ways to look at your processes and, below them, up to four **tools**. Tools with more than one page show them as tabs at the top. A tool your system can't run is not in the sidebar at all, and the bottom of the sidebar tells you which build you are on (`v0.17.0 · Linux · Omarchy`).
 
 | | |
 |---|---|

@@ -98,9 +98,17 @@ o.window({ class = "^ramdog-gerenciador$" }, { float = true, center = true, size
 
 Teclas: digite pra buscar, ↑/↓ pra escolher, Enter mostra o app, Delete fecha, Shift+Delete força, Esc sai.
 
+### Barra e terminal
+
+- `ramdog --bar-stream [--interval-ms 750]` imprime uma linha JSON por atualização com CPU, RAM, GPU, disco, rede, ventoinhas e os maiores apps, pronta para um painel de barra. `--bar-once` imprime uma linha só. Só no Linux.
+- `ramdog explain` descreve os processos mais pesados em linguagem simples e diz o que dá para fechar. F2 faz o mesmo no app.
+- `ramdog about` mostra a versão. Os dois últimos aceitam `--json` para scripts.
+
+**O que o `explain` envia.** Só quando você pede: o nome de até 12 programas com RAM, CPU e quantidade de processos, o total e o uso de RAM, o idioma e a versão do RamDog, para `ia.symbiose.si`. Linha de comando, caminhos e títulos de janela não são lidos para isso. Sem rede ou acima do limite diário, o RamDog responde com as regras embutidas. `RAMDOG_AI_URL` aponta para um servidor seu.
+
 ## Um passeio
 
-A barra lateral tem três jeitos de olhar os processos e, embaixo, até quatro **ferramentas**. Ferramenta com mais de uma página mostra as páginas em abas no topo. O que o seu sistema não roda nem aparece na barra, e o rodapé dela diz qual versão você tem (`v0.16.0 · Linux · Omarchy`).
+A barra lateral tem três jeitos de olhar os processos e, embaixo, até quatro **ferramentas**. Ferramenta com mais de uma página mostra as páginas em abas no topo. O que o seu sistema não roda nem aparece na barra, e o rodapé dela diz qual versão você tem (`v0.17.0 · Linux · Omarchy`).
 
 | | |
 |---|---|

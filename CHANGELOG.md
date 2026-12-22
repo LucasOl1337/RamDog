@@ -4,9 +4,30 @@ As mudanças são registradas por versão. As notas descrevem funcionalidades di
 
 ## [Não lançado]
 
+## [0.17.0] - 2026-12-22
+
+A conta da RAM aberta parcela por parcela, explicação dos processos por IA e dados do RamDog na barra do Omarchy.
+
+Patch notes: [v0.17.0](docs/releases/v0.17.0.md).
+
+### Adicionado
+
+- **Conta da RAM** (Linux): clicar numa parcela da faixa de RAM abre processos, arquivos em RAM, zram, kernel e a diferença até o total do sistema.
+- **Arquivos em RAM** (Linux): explorador das montagens tmpfs, como `/tmp` e `/dev/shm`, com o que está na RAM, o que está só alocado, quem usa cada pasta e o que não tem uso detectado. Não apaga nada.
+- **Explicar processos** (F2 ou `ramdog explain`): resumo em linguagem simples e aviso do que dá para fechar. Só roda quando pedido. Envia nome, RAM, CPU e quantidade de até 12 programas, mais o total e o uso de RAM. Sem rede, usa uma explicação local.
+- **Fora da lista**: ordenando por CPU, uma linha mostra o que o medidor conta e nenhuma linha exibe, como processos de vida curta e kernel.
+- `ramdog --bar-stream` e `--bar-once` (Linux): CPU, RAM, GPU, disco, rede, ventoinhas e os maiores apps em JSON, para painéis de barra. A RAM dos apps é PSS para todos os processos, medida aos poucos e guardada por processo.
+- **Sobre & Projetos** na janela e em `ramdog about`: versão, privacidade, código e outros projetos.
+
+### Mudado
+
+- A coleta no Linux pula leituras vazias de threads do kernel e de processos de outros usuários.
+- `./release` só cria a tag depois que a revisão exata de `main` passa nas cinco plataformas.
+
 ### Corrigido
 
-- No painel da barra do Omarchy, a RAM de apps com muitos processos aparecia inflada: só os 48 maiores processos eram medidos por PSS e os demais somavam a memória compartilhada uma vez cada. Com 200 processos do Chrome, cerca de 7 GB viravam 18 GB. Agora todos usam PSS, medido aos poucos e guardado por processo; quem ainda não foi medido conta só a memória exclusiva.
+- No Linux, memória compartilhada por mais de um processo e arquivos em tmpfs entram uma vez só na conta da RAM.
+- Soma de memória com processo sem leitura mostra `≥`, e leitura inválida de disco mostra `—` em vez de `0 KB/s`.
 
 ## [0.16.0] - 2026-10-16
 
