@@ -4,6 +4,11 @@ As mudanças são registradas por versão. As notas descrevem funcionalidades di
 
 ## [Não lançado]
 
+### Adicionado
+
+- Com a janela aberta (Linux), a última amostra de CPU, RAM, GPU e disco fica em `$XDG_RUNTIME_DIR/ramdog/metrics.json`, para outro programa exibir sem medir de novo. `ts` e `interval_ms` dizem se ela ainda vale.
+- `--no-top` em `--bar-stream` e `--bar-once`: só os medidores, sem percorrer os processos.
+
 ## [0.17.0] - 2026-12-22
 
 A conta da RAM aberta parcela por parcela, explicação dos processos por IA e dados do RamDog na barra do Omarchy.

@@ -58,6 +58,8 @@ mod screens;
 #[cfg(not(any(windows, target_os = "linux")))]
 #[path = "screens_stub.rs"]
 mod screens;
+#[cfg(target_os = "linux")]
+mod shared_metrics;
 mod signature;
 #[cfg(target_os = "linux")]
 mod startup_linux;

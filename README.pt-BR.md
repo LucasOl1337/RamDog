@@ -100,7 +100,8 @@ Teclas: digite pra buscar, ↑/↓ pra escolher, Enter mostra o app, Delete fech
 
 ### Barra e terminal
 
-- `ramdog --bar-stream [--interval-ms 750]` imprime uma linha JSON por atualização com CPU, RAM, GPU, disco, rede, ventoinhas e os maiores apps, pronta para um painel de barra. `--bar-once` imprime uma linha só. Só no Linux.
+- `ramdog --bar-stream [--interval-ms 750]` imprime uma linha JSON por atualização com CPU, RAM, GPU, disco, rede, ventoinhas e os maiores apps, pronta para um painel de barra. `--bar-once` imprime uma linha só. `--no-top` dispensa a varredura dos processos e deixa só os medidores. Só no Linux.
+- Com a janela aberta, a última amostra de CPU, RAM, GPU e disco fica em `$XDG_RUNTIME_DIR/ramdog/metrics.json`, para outro programa exibir sem medir de novo. Descarte-a quando `ts` for mais velho que alguns `interval_ms`. Só no Linux.
 - `ramdog explain` descreve os processos mais pesados em linguagem simples e diz o que dá para fechar. F2 faz o mesmo no app.
 - `ramdog about` mostra a versão. Os dois últimos aceitam `--json` para scripts.
 

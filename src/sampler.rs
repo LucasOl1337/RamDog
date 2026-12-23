@@ -200,6 +200,8 @@ pub fn spawn(ctx: egui::Context, interval_ms: u64) -> SamplerHandle {
                             });
                         }
                     }
+                    #[cfg(target_os = "linux")]
+                    crate::shared_metrics::publish(&mem, &sys, &hwtemp, iv.as_millis() as u64);
                     let snap = Snapshot {
                         procs,
                         windows,

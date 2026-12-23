@@ -119,7 +119,8 @@ Other Linux desktops get everything except Screens, which needs Hyprland. Detail
 
 ### Bar and terminal
 
-- `ramdog --bar-stream [--interval-ms 750]` prints one JSON line per update with CPU, RAM, GPU, disk, network, fans and the top apps, ready for a bar widget. `--bar-once` prints a single line. Linux only.
+- `ramdog --bar-stream [--interval-ms 750]` prints one JSON line per update with CPU, RAM, GPU, disk, network, fans and the top apps, ready for a bar widget. `--bar-once` prints a single line. `--no-top` skips the per-process scan and leaves only the meters. Linux only.
+- While the window is open, the latest CPU, RAM, GPU and disk sample is kept in `$XDG_RUNTIME_DIR/ramdog/metrics.json`, so another program can display it without sampling again. Discard it when `ts` is older than a few `interval_ms`. Linux only.
 - `ramdog explain` describes the heaviest processes in plain language and says what is safe to close. F2 does the same in the app.
 - `ramdog about` shows the version. Add `--json` to any of the last two for scripts.
 

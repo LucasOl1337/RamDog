@@ -1177,6 +1177,8 @@ fn normalize_group(comm: &str) -> String {
 
 pub fn run(args: &[String], once: bool) {
     let interval_ms = parse_interval_ms(args).clamp(250, 5000);
+    // Quem só mostra os medidores dispensa a varredura de `/proc/<pid>`, a parte cara.
+    let want_top = !args.iter().any(|a| a == "--no-top");
 
     // Ensure the Linux kernel sends SIGTERM if the parent shell ever dies/restarts (zero orphans).
     unsafe {
@@ -1238,7 +1240,7 @@ pub fn run(args: &[String], once: bool) {
             (Some(p), Some(c)) => cpu_pct_delta(p, c),
             _ => None,
         };
-        if let Some(c) = cur_cpu {
+        if let Some(c) = cur_cpu.filter(|_| want_top) {
             top_scanner.refresh(c.total);
         }
         let disk = disk_state.sample(hwmon.nvme_temp());
@@ -1278,7 +1280,7 @@ pub fn run(args: &[String], once: bool) {
             _ => None,
         };
         if let Some(c) = cur_cpu {
-            if tick % 2 == 0 {
+            if want_top && tick % 2 == 0 {
                 top_scanner.refresh(c.total);
             }
         }
